@@ -2,6 +2,7 @@
 
 pub mod draw;
 mod glyphs;
+mod home;
 mod icons;
 mod lists;
 mod page;
@@ -23,9 +24,15 @@ use glyphs::{Btn, Glyphs, glyph};
 const PAD: f32 = 26.0;
 const GAP: f32 = 14.0;
 const CARD_H: f32 = 112.0;
-const SHELF_H: f32 = 46.0 + CARD_H + 26.0;
 const TOP: f32 = 66.0;
 const HINTS: f32 = 44.0;
+
+/// How many cards stand side by side, and how wide they are.
+fn columns(area: Rect) -> (usize, f32) {
+    let room = area.width() - 2.0 * PAD;
+    let cols = (((room + GAP) / (300.0 + GAP)) as usize).max(1);
+    (cols, (room - (cols - 1) as f32 * GAP) / cols as f32)
+}
 
 impl Scroll {
     /// One frame on the way; true while it moves.
@@ -188,7 +195,7 @@ impl App {
         if self.side.is_some() {
             v.push((Btn::B, t("Shelves", "К подборкам")));
         } else {
-            v.push((Btn::B, if inside { t("Back", "Назад") } else { t("Panel", "Панель") }));
+            v.push((Btn::B, if inside { t("Back", "Назад") } else if self.unfolded() { t("Fold", "Свернуть") } else { t("Panel", "Панель") }));
         }
         if matches!(self.view(), View::Search { .. } | View::Installed { .. }) && self.packages() {
             v.push((Btn::View, if self.all { t("Programs only", "Только программы") } else { t("Packages too", "И пакеты") }));
@@ -251,7 +258,7 @@ impl App {
         let mut opened: Option<String> = None;
         match &mut v {
             View::Home { .. } if self.shelves.iter().all(Vec::is_empty) => self.empty_store(ui, area),
-            View::Home { row, cols, down, side } => opened = self.home(ui, area, row, cols, down, side),
+            View::Home { row, at, open, down } => opened = self.home(ui, area, row, at, open, down),
             View::Shelf { n, ids, sel, down } => {
                 let title = picks::SHELVES[*n].title();
                 let head = format!("{title}  ·  {}", programs(ids.len()));
@@ -363,78 +370,14 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn home(&mut self, ui: &mut Ui, area: Rect, row: &mut usize, cols: &mut [usize], down: &mut Scroll, side: &mut [Scroll]) -> Option<String> {
-        let dt = ui.input(|i| i.stable_dt).min(0.05);
-        // The wheel goes down, and with Shift along the shelf.
-        let along = ui.input(|i| i.smooth_scroll_delta.x);
-        Self::drag(ui, area, down);
-        let n = self.shelves.len();
-        let whole = 14.0 + n as f32 * SHELF_H;
-        let top = 14.0 + *row as f32 * SHELF_H;
-        down.show(top - 14.0, top + SHELF_H, area.height());
-        let mut moving = down.step(whole - area.height(), dt);
-        let w = ((area.width() - 2.0 * PAD - 3.0 * GAP) / 4.0).clamp(270.0, 380.0);
-        let mut opened = None;
-        for i in 0..n {
-            let y = area.top() + 14.0 + i as f32 * SHELF_H - down.at;
-            if y > area.bottom() || y + SHELF_H < area.top() {
-                continue;
-            }
-            let ids = self.shelves[i].clone();
-            let p = ui.painter().clone();
-            line(&p, pos2(area.left() + PAD, y + 22.0), picks::SHELVES[i].title(), 21.0, if *row == i { TEXT } else { DIM }, 600.0);
-            let s = &mut side[i];
-            let strip = Rect::from_min_size(pos2(area.left(), y + 42.0), vec2(area.width(), CARD_H + 10.0));
-            if along != 0.0 && ui.rect_contains_pointer(strip) {
-                s.to -= along;
-                s.at = s.to;
-                s.follow = false;
-            }
-            let len = ids.len() as f32 * (w + GAP) + 190.0;
-            let view = area.width() - 2.0 * PAD;
-            let from = cols[i] as f32 * (w + GAP);
-            s.show(from, from + if cols[i] == ids.len() { 190.0 } else { w }, view);
-            moving |= s.step(len - view, dt);
-            for k in 0..=ids.len() {
-                let x = area.left() + PAD + k as f32 * (w + GAP) - s.at;
-                if x > area.right() || x + w < area.left() {
-                    continue;
-                }
-                let on = *row == i && cols[i] == k;
-                if let Some(id) = ids.get(k) {
-                    let r = Rect::from_min_size(pos2(x, y + 46.0), vec2(w, CARD_H));
-                    if self.card(ui, r, id, on) {
-                        (*row, cols[i]) = (i, k);
-                        opened = Some(id.clone());
-                    }
-                } else {
-                    let r = Rect::from_min_size(pos2(x, y + 46.0), vec2(190.0, CARD_H));
-                    let resp = ui.interact(r, Id::new(("all", i)), Sense::click());
-                    button(&p, r, t("See all", "Показать все"), false, on && self.side.is_none(), resp.hovered());
-                    if resp.clicked() {
-                        (*row, cols[i]) = (i, k);
-                        self.by_pad = false;
-                        self.open_shelf(i);
-                    }
-                }
-            }
-        }
-        if moving {
-            ui.ctx().request_repaint();
-        }
-        opened
-    }
-
     /// A grid of programs; the one clicked.
     fn cards(&mut self, ui: &mut Ui, area: Rect, head: &str, ids: &[String], sel: &mut Option<usize>, down: &mut Scroll) -> Option<String> {
         let dt = ui.input(|i| i.stable_dt).min(0.05);
         ui.set_clip_rect(area);
         Self::drag(ui, area, down);
         let room = area.width() - 2.0 * PAD;
-        let cols = (((room + GAP) / (330.0 + GAP)) as usize).max(1);
+        let (cols, w) = columns(area);
         self.columns = cols;
-        let w = (room - (cols - 1) as f32 * GAP) / cols as f32;
         let head_h = 52.0;
         let pitch = CARD_H + GAP;
         let whole = head_h + ids.len().div_ceil(cols) as f32 * pitch + 6.0;

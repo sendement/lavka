@@ -126,8 +126,9 @@ pub enum View {
     /// What goes on and is done.
     Work { sel: usize, down: Scroll },
     Settings { sel: usize, down: Scroll },
-    /// The shelves.
-    Home { row: usize, cols: Vec<usize>, down: Scroll, side: Vec<Scroll> },
+    /// The shelves: the chosen cell `at` of the shelf `row`, and which are
+    /// unfolded.
+    Home { row: usize, at: usize, open: Vec<bool>, down: Scroll },
     /// Everything of a shelf.
     Shelf { n: usize, ids: Vec<String>, sel: usize, down: Scroll },
     /// `sel` None: the field.
@@ -277,6 +278,8 @@ pub struct App {
     freshened: bool,
     pub fetch_error: Option<String>,
     pub shelves: Vec<Vec<String>>,
+    /// How many programs their categories have in all.
+    pub whole: Vec<usize>,
     pub installed: HashMap<Source, InstalledBy>,
     /// Installed ones that no catalogue has.
     extra: HashMap<String, Arc<Pkg>>,
@@ -353,6 +356,7 @@ impl App {
             freshened: false,
             fetch_error: None,
             shelves: Vec::new(),
+            whole: Vec::new(),
             installed: HashMap::new(),
             extra: HashMap::new(),
             updates: Vec::new(),
@@ -373,7 +377,7 @@ impl App {
             next: 1,
             tab: HOME,
             tabs: [
-                vec![View::Home { row: 0, cols: vec![0; picks::SHELVES.len()], down: Scroll::default(), side: vec![Scroll::default(); picks::SHELVES.len()] }],
+                vec![View::Home { row: 0, at: 0, open: vec![false; picks::SHELVES.len()], down: Scroll::default() }],
                 vec![View::Search { sel: None, down: Scroll::default() }],
                 vec![View::Installed { sel: None, down: Scroll::default() }],
                 vec![View::Basket { sel: 0, down: Scroll::default() }],
@@ -783,8 +787,7 @@ impl App {
     fn at_left(&self) -> bool {
         let first = |sel: &Option<usize>| sel.is_none_or(|s| s % self.columns.max(1) == 0);
         match self.view() {
-            View::Home { row, cols, .. } => cols.get(*row).is_none_or(|c| *c == 0),
-            View::Shelf { sel, .. } => sel % self.columns.max(1) == 0,
+            View::Home { at: sel, .. } | View::Shelf { sel, .. } => sel % self.columns.max(1) == 0,
             View::Search { sel, .. } | View::Installed { sel, .. } => first(sel),
             View::Updates { .. } | View::Basket { .. } | View::Work { .. } => true,
             View::Page { row, btn, shot, .. } => match row {
@@ -907,28 +910,23 @@ impl App {
             }
             Msg::Catalog(c) => {
                 let c = self.aur.as_ref().map(|l| c.with_aur(l)).unwrap_or(c);
-                self.shelves = picks::SHELVES
+                (self.shelves, self.whole) = picks::SHELVES
                     .iter()
                     .map(|s| {
-                        let mut v = s.chosen(&c);
+                        let (all, mut v) = (s.members(&c), s.chosen(&c));
+                        let n = all.len();
                         if v.len() < 8 {
-                            v = s.members(&c);
+                            v = all;
                         }
                         v.truncate(16);
-                        v
+                        (v, n)
                     })
-                    .collect();
+                    .unzip();
                 self.cat = Some(Arc::new(c));
                 self.freshen();
                 self.find_again();
                 self.extras();
                 self.check_aur();
-                // Shelves may have become shorter.
-                if let View::Home { cols, .. } = &mut self.tabs[HOME][0] {
-                    for (c, s) in cols.iter_mut().zip(&self.shelves) {
-                        *c = (*c).min(s.len());
-                    }
-                }
             }
             Msg::Nix(l) => {
                 self.nix = Some(Arc::new(l));
@@ -1571,8 +1569,23 @@ impl App {
         }
     }
 
+    fn home_cells(&self, n: usize, open: bool) -> Vec<Cell> {
+        self.shelves.get(n).map_or(Vec::new(), |s| cells(s.len(), self.whole[n], self.columns.max(1), open))
+    }
+
+    /// The shelf stood on is unfolded: B folds it first.
+    pub fn unfolded(&self) -> bool {
+        matches!(self.view(), View::Home { row, open, .. } if self.home_cells(*row, open[*row]).contains(&Cell::Less))
+    }
+
     fn back(&mut self) {
-        if self.tabs[self.tab].len() > 1 {
+        if self.unfolded() {
+            // Drawing brings the chosen cell back to what is left.
+            if let View::Home { row, open, down, .. } = self.view_mut() {
+                open[*row] = false;
+                down.follow = true;
+            }
+        } else if self.tabs[self.tab].len() > 1 {
             if let Some(View::Review { .. }) = self.tabs[self.tab].pop() {
                 self.reading = None;
             }
@@ -1588,7 +1601,10 @@ impl App {
     /// What the chosen card is, on a screen with cards.
     pub fn chosen(&self) -> Option<String> {
         match self.view() {
-            View::Home { row, cols, .. } => self.shelves.get(*row)?.get(*cols.get(*row)?).cloned(),
+            View::Home { row, at, open, .. } => match self.home_cells(*row, open[*row]).get(*at)? {
+                Cell::Card(n) => self.shelves[*row].get(*n).cloned(),
+                _ => None,
+            },
             View::Shelf { ids, sel, .. } => ids.get(*sel).cloned(),
             View::Search { sel, .. } => self.hits.get((*sel)?).cloned(),
             View::Installed { sel, .. } => self.installed_ids().get((*sel)?).cloned(),
@@ -1611,7 +1627,10 @@ impl App {
         let chosen = self.chosen();
         let cols = self.columns.max(1);
         // Screens that need to know something else first.
-        let lens: Vec<usize> = self.shelves.iter().map(Vec::len).collect();
+        let shelves = match self.view() {
+            View::Home { open, .. } => (0..self.shelves.len()).map(|i| self.home_cells(i, open[i])).collect(),
+            _ => Vec::new(),
+        };
         let (hits, own, lines) = (self.hits.len(), self.own.len(), if self.tab == WORK { self.work_lines() } else { self.lines() });
         let ups = if self.tab == UPDATES { self.ups().len() } else { 0 };
         let sets = self.sets();
@@ -1622,29 +1641,23 @@ impl App {
             _ => (Vec::new(), 0),
         };
         match self.view_mut() {
-            View::Home { row, cols, down, side } => {
+            View::Home { row, at, open, down } => {
+                let lens: Vec<usize> = shelves.iter().map(Vec::len).collect();
                 if lens.iter().all(|l| *l == 0) {
                     if a == Action::Accept {
                         self.fetch();
                     }
                     return;
                 }
-                match a {
-                    Action::Up => *row = row.saturating_sub(1),
-                    Action::Down => *row = (*row + 1).min(lens.len() - 1),
-                    Action::LeftTrigger => *row = row.saturating_sub(3),
-                    Action::RightTrigger => *row = (*row + 3).min(lens.len() - 1),
-                    Action::Left => cols[*row] = cols[*row].saturating_sub(1),
-                    // One past the last: "All".
-                    Action::Right => cols[*row] = (cols[*row] + 1).min(lens[*row]),
-                    Action::Accept if cols[*row] == lens[*row] => {
-                        let n = *row;
-                        return self.open_shelf(n);
-                    }
-                    _ => {}
-                }
                 down.follow = true;
-                side[*row].follow = true;
+                let n = *row;
+                match (a, shelves[n].get(*at)) {
+                    // The first of the unfolded ones takes the button's place.
+                    (Action::Accept, Some(Cell::More(_))) => open[n] = true,
+                    (Action::Accept, Some(Cell::Less)) => open[n] = false,
+                    (Action::Accept, Some(Cell::All)) => return self.open_shelf(n),
+                    _ => (*row, *at) = step_home(a, n, *at, &lens, cols),
+                }
             }
             View::Shelf { ids, sel, down, .. } => {
                 *sel = grid(a, *sel, ids.len(), cols).unwrap_or(*sel);
@@ -1784,6 +1797,74 @@ impl App {
         let ids = s.members(c);
         self.tabs[self.tab].push(View::Shelf { n, ids, sel: 0, down: Scroll::default() });
     }
+}
+
+/// What stands on a shelf of the first page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Card(usize),
+    /// Unfolds; so many are hidden.
+    More(usize),
+    /// Everything of the category.
+    All,
+    Less,
+}
+
+/// A shelf of `len` programs, its category having `whole`: two rows, and
+/// the rest when `open`.
+pub fn cells(len: usize, whole: usize, cols: usize, open: bool) -> Vec<Cell> {
+    let fit = (cols * 2).max(2);
+    if len <= fit {
+        return (0..len).map(Cell::Card).collect();
+    }
+    if !open {
+        return (0..fit - 1).map(Cell::Card).chain([Cell::More(len + 1 - fit)]).collect();
+    }
+    let all = (whole > len).then_some(Cell::All);
+    (0..len).map(Cell::Card).chain(all).chain([Cell::Less]).collect()
+}
+
+/// A step over the shelves of the first page, from the cell `at` of `row`.
+fn step_home(a: Action, row: usize, at: usize, lens: &[usize], cols: usize) -> (usize, usize) {
+    let col = at % cols;
+    let next = |from: usize| (from + 1..lens.len()).find(|i| lens[*i] > 0);
+    let prev = |from: usize| (0..from).rev().find(|i| lens[*i] > 0);
+    let first = |i: usize| (i, col.min(lens[i] - 1));
+    match a {
+        Action::Down if at / cols == lens[row].saturating_sub(1) / cols => next(row).map_or((row, at), first),
+        Action::Up if at < cols => prev(row).map_or((row, at), |i| (i, ((lens[i] - 1) / cols * cols + col).min(lens[i] - 1))),
+        Action::RightTrigger => next(row).map_or((row, at), first),
+        // To the shelf's beginning, then to the one above.
+        Action::LeftTrigger if at < cols => prev(row).map_or((row, at), first),
+        Action::LeftTrigger => (row, col),
+        Action::Home => (next(0).filter(|_| lens[0] == 0).unwrap_or(0), 0),
+        Action::End => prev(lens.len()).map_or((row, at), |i| (i, lens[i] - 1)),
+        _ => (row, grid(a, at, lens[row], cols).unwrap_or(at)),
+    }
+}
+
+#[test]
+fn shelves_fold() {
+    use Cell::*;
+    assert_eq!(cells(5, 9, 3, false), [Card(0), Card(1), Card(2), Card(3), Card(4)]);
+    assert_eq!(cells(6, 6, 3, true).len(), 6, "all fit: nothing to fold");
+    assert_eq!(cells(16, 90, 3, false)[4..], [Card(4), More(11)]);
+    assert_eq!(cells(16, 90, 3, true)[15..], [Card(15), All, Less]);
+    assert_eq!(cells(7, 7, 3, true)[6..], [Card(6), Less]);
+    assert_eq!(cells(3, 3, 1, false), [Card(0), More(2)]);
+    let lens = [6, 0, 5, 18];
+    let go = |a, row, at| step_home(a, row, at, &lens, 3);
+    assert_eq!(go(Action::Down, 0, 2), (0, 5));
+    assert_eq!(go(Action::Down, 0, 5), (2, 2), "over the empty one");
+    assert_eq!(go(Action::Down, 2, 2), (2, 4), "under a short row: its last");
+    assert_eq!(go(Action::Up, 2, 2), (0, 5));
+    assert_eq!(go(Action::Up, 3, 2), (2, 4));
+    assert_eq!(go(Action::Up, 0, 1), (0, 1));
+    assert_eq!(go(Action::Down, 3, 17), (3, 17));
+    assert_eq!(go(Action::Right, 0, 2), (0, 2));
+    assert_eq!(go(Action::LeftTrigger, 3, 10), (3, 1));
+    assert_eq!(go(Action::End, 0, 0), (3, 17));
+    assert_eq!(go(Action::Home, 3, 9), (0, 0));
 }
 
 /// A step in a grid; None: up and out of it.

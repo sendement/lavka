@@ -63,10 +63,18 @@ fn walk() {
         let a = h.state();
         a.shelves[row].iter().position(|i| !a.is_here(i)).unwrap()
     };
+    // To a program of a shelf, unfolding it when it is hidden.
+    let stand = |h: &mut H, shelf: usize, n: usize| {
+        let hidden = n + 1 >= h.state().columns * 2;
+        if let View::Home { row, at, open, down } = &mut h.state_mut().tabs[HOME][0] {
+            (*row, *at, open[shelf], down.follow) = (shelf, n, hidden, true);
+        }
+        settle(h, 2);
+    };
     let (one, two) = (new(&h, 0), new(&h, 2));
-    press(&mut h, &vec![Right; one]);
-    press(&mut h, &[Select, Down, Down]);
-    press(&mut h, &vec![Right; two]);
+    stand(&mut h, 0, one);
+    press(&mut h, &[Select]);
+    stand(&mut h, 2, two);
     press(&mut h, &[Select]);
     assert_eq!(h.state().basket.len(), 2);
     snap(&mut h, "02-home-basket");
@@ -82,7 +90,35 @@ fn walk() {
     press(&mut h, &[Back]);
     assert!(matches!(h.state().view(), View::Home { row: 2, .. }), "back to the same place");
     // All of a shelf.
-    press(&mut h, &[Right; 20]);
+    // Unfolded by its last tile, folded by B and by "Fold".
+    let folded = |h: &H| matches!(h.state().view(), View::Home { row: 2, open, .. } if !open[2]);
+    if !folded(&h) {
+        press(&mut h, &[Back]);
+    }
+    assert!(folded(&h) && h.state().side.is_none());
+    let more = h.state().columns * 2 - 1;
+    stand(&mut h, 2, 0);
+    press(&mut h, &[Down]);
+    press(&mut h, &vec![Right; more]);
+    assert!(h.state().chosen().is_none(), "the tile");
+    snap(&mut h, "06-folded");
+    press(&mut h, &[Accept]);
+    assert!(!folded(&h) && h.state().chosen().as_ref() == h.state().shelves[2].get(more));
+    snap(&mut h, "06-unfolded");
+    press(&mut h, &[Back]);
+    assert!(folded(&h) && h.state().side.is_none());
+    press(&mut h, &[Accept]);
+    let end = h.state().shelves[2].len();
+    if let View::Home { at, .. } = &mut h.state_mut().tabs[HOME][0] {
+        *at = end + 1;
+    }
+    snap(&mut h, "06-unfolded-end");
+    press(&mut h, &[Accept]);
+    assert!(folded(&h));
+    press(&mut h, &[Accept]);
+    if let View::Home { at, .. } = &mut h.state_mut().tabs[HOME][0] {
+        *at = end;
+    }
     press(&mut h, &[Accept, Down, Down, Down, Right]);
     assert!(matches!(h.state().view(), View::Shelf { n: 2, .. }));
     snap(&mut h, "06-shelf");
@@ -128,6 +164,9 @@ fn walk() {
     press(&mut h, &[Accept]);
     assert!(matches!(it, Side::Shelf(2)) && h.state().side_now() == it && h.state().side.is_none());
     snap(&mut h, "19-category");
+    // Out of the category, the shelf folded, then the panel.
+    press(&mut h, &[Back]);
+    assert!(h.state().unfolded());
     press(&mut h, &[Back, Back]);
     assert!(h.state().side.is_some());
     press(&mut h, &[Right]);
