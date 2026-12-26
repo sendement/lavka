@@ -32,7 +32,7 @@ fn key_name(b: Btn) -> &'static str {
         Btn::Y => "Ctrl+F",
         Btn::LB => "Tab",
         Btn::LT => "PgUp / PgDn",
-        Btn::View => "View",
+        Btn::View => "F3",
         Btn::Menu => "F2",
         Btn::Dpad => "↑↓←→",
     }

@@ -2,6 +2,7 @@
 
 mod app;
 mod catalog;
+mod desktop;
 mod flatpak;
 mod fonts;
 mod i18n;
@@ -11,11 +12,13 @@ mod input;
 #[allow(dead_code)]
 mod keyboard;
 mod osk;
+mod pacman;
 mod picks;
 mod search;
 #[cfg(test)]
 mod shots;
 mod ui;
+mod work;
 
 fn main() -> eframe::Result {
     i18n::detect();

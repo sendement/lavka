@@ -5,9 +5,9 @@ use egui::{Color32, Id, Rect, Sense, Ui, pos2, vec2};
 use super::draw::*;
 use super::{PAD, Scroll};
 use crate::app::{App, Do, State};
-use crate::catalog::Art;
-use crate::flatpak::Op;
+use crate::catalog::{Art, Source};
 use crate::i18n::t;
+use crate::work::Op;
 
 const SHOT_H: f32 = 236.0;
 
@@ -20,6 +20,7 @@ fn label(d: Do, wanted: bool) -> &'static str {
         Do::Basket if wanted => t("Out of the basket", "Из корзины"),
         Do::Basket => t("To the basket", "В корзину"),
         Do::Stop => t("Stop", "Остановить"),
+        Do::Other => t("Another source", "Другой источник"),
         Do::Site => t("Web site", "Сайт"),
     }
 }
@@ -64,25 +65,34 @@ impl App {
             let bar = Rect::from_min_size(pos2(bx + 10.0, y + 30.0), vec2((area.right() - PAD - bx - 10.0).clamp(80.0, 460.0), 8.0));
             line(&p, pos2(bar.left(), y + 14.0), &self.job_words(&j), 16.0, TEXT, bar.width());
             let part = if let State::Going(s) = &j.state { s.percent } else { Some(0) };
-            progress(&p, bar, part.filter(|_| j.op != Op::Remove).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
+            progress(&p, bar, part.filter(|_| j.op != Op::Remove || j.source == Source::Pacman).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
         } else if let Some(State::Failed(e)) = self.jobs.iter().rev().find(|j| j.id == id).map(|j| &j.state) {
             text(&p, pos2(bx + 10.0, y + 13.0), e, 16.0, BAD, area.right() - PAD - bx - 10.0, 2);
         }
         y += 48.0 + 18.0;
         // In short.
-        let mut facts: Vec<(&str, String)> = vec![(t("From", "Откуда"), if k.remote.is_empty() { k.source.name().into() } else { format!("{} · {}", k.source.name(), k.remote) })];
-        let here = self.installed.get(id).cloned();
-        let version = here.as_ref().map(|i| i.version.clone()).filter(|v| !v.is_empty()).unwrap_or(k.version.clone());
+        let Some(o) = self.offer(id) else { return };
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        facts.push((t("From", "Откуда"), if o.from.is_empty() { o.source.name().into() } else { format!("{} · {}", o.source.name(), o.from) }));
+        let here = self.here(id, o.source).cloned();
+        let version = here.as_ref().map(|i| i.version.clone()).filter(|v| !v.is_empty()).unwrap_or(o.version.clone());
         if !version.is_empty() {
             facts.push((t("Version", "Версия"), version));
         }
-        match (&here, self.sizes.get(id)) {
+        if let Some(n) = self.news.iter().find(|n| o.source == Source::Pacman && n.name == o.id) {
+            facts.push((t("Newer, comes with the system", "Новее, придёт с системой"), n.to.clone()));
+        }
+        match (&here, o.sizes.as_ref().or_else(|| self.sizes.get(&o.id)?.as_ref())) {
             (Some(i), _) if !i.size.is_empty() => facts.push((t("Takes", "Занимает"), units(&i.size))),
-            (None, Some(Some((d, i)))) => {
+            (None, Some((d, i))) => {
                 facts.push((t("Download", "Скачать"), units(d)));
                 facts.push((t("Will take", "Займёт"), units(i)));
             }
             _ => {}
+        }
+        let others: Vec<&str> = k.offers.iter().map(|x| x.source).filter(|s| *s != o.source).map(Source::name).collect();
+        if !others.is_empty() {
+            facts.push((t("Also in", "Есть и в"), others.join(", ")));
         }
         if let Some(l) = licence(&k.license) {
             facts.push((t("Licence", "Лицензия"), l));
@@ -210,8 +220,9 @@ impl App {
 
 /// "58.1 MB" → "58.1 МБ".
 pub(super) fn units(s: &str) -> String {
+    let s = &s.replace("KiB", "kB").replace("MiB", "MB").replace("GiB", "GB");
     if !crate::i18n::ru() {
-        return s.into();
+        return s.clone();
     }
     [("B/s", "Б/с"), ("bytes/s", "байт/с"), ("kБ/с", "КБ/с"), ("MБ/с", "МБ/с"), (" bytes", " байт"), (" kB", " КБ"), (" MB", " МБ"), (" GB", " ГБ")].iter().fold(s.to_owned(), |s, (a, b)| s.replace(a, b))
 }

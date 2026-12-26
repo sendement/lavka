@@ -117,6 +117,9 @@ fn load(key: &Key) -> Option<ColorImage> {
     if matches!(&key.0, Art::File(f) if f.extension().is_some_and(|e| e == "svg")) {
         return vector(&bytes, key.1);
     }
+    if matches!(&key.0, Art::File(f) if f.extension().is_some_and(|e| e == "jxl")) {
+        return jxl(&bytes);
+    }
     let img = image::load_from_memory(&bytes).ok()?;
     let img = if img.width().max(img.height()) > key.1 { img.resize(key.1, key.1, image::imageops::FilterType::Triangle) } else { img }.to_rgba8();
     Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
@@ -131,8 +134,29 @@ fn vector(bytes: &[u8], px: u32) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_premultiplied([px as usize, px as usize], map.data()))
 }
 
+/// Arch's icons are JPEG XL.
+fn jxl(bytes: &[u8]) -> Option<ColorImage> {
+    let img = jxl_oxide::JxlImage::builder().read(bytes).ok()?;
+    let frame = img.render_frame(0).ok()?;
+    let mut s = frame.stream();
+    let (w, h, n) = (s.width() as usize, s.height() as usize, s.channels() as usize);
+    let mut buf = vec![0u8; w * h * n];
+    s.write_to_buffer(&mut buf);
+    let rgba: Vec<u8> = match n {
+        4 => buf,
+        3 => buf.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        2 => buf.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        _ => return None,
+    };
+    Some(ColorImage::from_rgba_unmultiplied([w, h], &rgba))
+}
+
+pub fn cache_root() -> Option<PathBuf> {
+    std::env::var_os("LAVKA_CACHE").map(PathBuf::from).or_else(|| Some(dirs::cache_dir()?.join("lavka")))
+}
+
 fn cache() -> Option<PathBuf> {
-    Some(std::env::var_os("LAVKA_CACHE").map(PathBuf::from).or_else(|| Some(dirs::cache_dir()?.join("lavka")))?.join("pictures"))
+    Some(cache_root()?.join("pictures"))
 }
 
 fn fetch(url: &str) -> Option<Vec<u8>> {
@@ -142,6 +166,9 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
     if let Ok(b) = std::fs::read(&file) {
         return Some(b);
     }
+    // Err: it is there already.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent("lavka").build().into();
     let bytes = agent.get(url).call().ok()?.into_body().into_with_config().limit(MOST).read_to_vec().ok()?;
     std::fs::create_dir_all(file.parent()?).ok()?;

@@ -6,12 +6,13 @@ mod page;
 
 use egui::{Align2, Color32, FontId, Id, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::app::{App, BASKET, Job, Line, Scroll, State, View};
-use crate::flatpak::Op;
+use crate::app::{App, SYSTEM, BASKET, Job, Line, Scroll, State, View};
+use crate::catalog::Source;
 use crate::i18n::{programs, t};
 use crate::input::Action;
 use crate::keyboard::{self, OskKey, Slot};
 use crate::picks;
+use crate::work::{Op, Stage};
 use draw::*;
 use glyphs::{Btn, Glyphs, glyph};
 
@@ -88,6 +89,11 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// There is a store with more than programs.
+    fn packages(&self) -> bool {
+        self.stores.is_some_and(|s| s.pacman)
+    }
+
     fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key};
         for e in ctx.input(|i| i.events.clone()) {
@@ -105,6 +111,7 @@ impl App {
                         Key::Insert => Action::Select,
                         Key::F if modifiers.command => Action::Actions,
                         Key::F2 => Action::Menu,
+                        Key::F3 => Action::View,
                         Key::Tab if modifiers.shift => Action::PrevTab,
                         Key::Tab => Action::NextTab,
                         Key::PageUp => Action::LeftTrigger,
@@ -144,12 +151,12 @@ impl App {
         let mut x = r.left() + PAD;
         x += line(&p, pos2(x, y), "Lavka", 26.0, ACCENT, 200.0) + 30.0;
         let names = [t("Shelves", "Подборки"), t("Search", "Поиск"), t("Installed", "Установлено"), t("Basket", "Корзина")];
-        let marks = [0, 0, self.updates.len(), self.basket.len()];
+        let marks = [0, 0, self.newer(), self.basket.len()];
         for (i, name) in names.into_iter().enumerate() {
             let on = self.tab == i;
             let g = lay(&p, name, 18.0, if on { TEXT } else { DIM }, 300.0, 1);
             let mark = marks[i];
-            let w = g.size().x + 36.0 + if mark > 0 { 30.0 } else { 0.0 };
+            let w = g.size().x + 36.0 + if mark > 0 { 34.0 } else { 0.0 };
             let b = Rect::from_min_size(pos2(x, y - 21.0), vec2(w, 42.0));
             let resp = ui.interact(b, Id::new(("tab", i)), Sense::click());
             if on || resp.hovered() {
@@ -157,8 +164,9 @@ impl App {
             }
             p.galley(pos2(b.left() + 18.0, y - g.size().y / 2.0), g, TEXT);
             if mark > 0 {
-                let c = pos2(b.right() - 25.0, y);
-                p.circle_filled(c, 12.0, if i == BASKET { ACCENT } else { GOOD });
+                let c = pos2(b.right() - 26.0, y);
+                let wide = 24.0 + (mark.to_string().len() as f32 - 1.0) * 5.0;
+                p.rect_filled(Rect::from_center_size(c, vec2(wide, 24.0)), 12.0, if i == BASKET { ACCENT } else { GOOD });
                 p.text(c, Align2::CENTER_CENTER, mark.to_string(), FontId::proportional(14.0), BACK);
             }
             if resp.clicked() {
@@ -221,6 +229,9 @@ impl App {
         }
         if self.tab != 0 || self.tabs[self.tab].len() > 1 {
             v.push((Btn::B, t("Back", "Назад")));
+        }
+        if matches!(self.view(), View::Search { .. } | View::Installed { .. }) && self.packages() {
+            v.push((Btn::View, if self.all { t("Programs only", "Только программы") } else { t("Packages too", "И пакеты") }));
         }
         v.push((Btn::Y, t("Search", "Поиск")));
         if self.tab != BASKET {
@@ -305,6 +316,17 @@ impl App {
                     opened = self.cards(ui, rest, &head, &hits, sel, down);
                 }
                 self.hits = hits;
+                if self.packages() {
+                    let at = field.bottom() + 6.0 + 28.0 - if self.hits.is_empty() { 0.0 } else { down.at };
+                    let clip = ui.clip_rect();
+                    ui.set_clip_rect(rest);
+                    let was = self.all;
+                    self.packages_button(ui, pos2(area.right() - PAD, at));
+                    ui.set_clip_rect(clip);
+                    if self.all != was {
+                        (*sel, *down) = (None, Scroll::default());
+                    }
+                }
             }
             View::Installed { sel, down } => opened = self.own(ui, area, sel, down),
             View::Basket { sel, down } => opened = self.basket_view(ui, area, sel, down),
@@ -337,10 +359,10 @@ impl App {
             p.galley(pos2(c.x - g.size().x / 2.0, y), g, color);
         };
         let time = ui.input(|i| i.time);
-        if self.cat.is_none() || self.flatpak.is_none() {
+        if self.cat.is_none() || self.stores.is_none() {
             say(c.y - 40.0, t("Reading the catalogue…", "Читаю каталог…"), 22.0, DIM);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        } else if self.flatpak == Some(false) {
+        } else if !self.stores.is_some_and(|s| s.flatpak) {
             say(c.y - 70.0, t("Flatpak is not installed", "Flatpak не установлен"), 28.0, TEXT);
             say(
                 c.y - 20.0,
@@ -479,7 +501,9 @@ impl App {
     pub(super) fn icon(&mut self, p: &Painter, r: Rect, id: &str) {
         let Some(k) = self.pkg(id) else { return letter(p, r, id, id) };
         let px = if r.width() > 80.0 { 256 } else { 128 };
-        match &k.icon {
+        // What no catalogue has a picture of may have brought one along.
+        let own = || k.offers.iter().find_map(|o| self.installed.get(&o.source)?.get(&o.id)?.icon.clone());
+        match &k.icon.clone().or_else(own) {
             Some(a) => match self.images.get(a, px) {
                 Some(tex) => {
                     let s = tex.size_vec2();
@@ -505,7 +529,7 @@ impl App {
         self.icon(&p, icon, id);
         let x = icon.right() + 14.0;
         let w = r.right() - x - 14.0;
-        let mark = self.wanted(id).is_some() || self.installed.contains_key(id);
+        let mark = self.wanted(id).is_some() || self.is_here(id);
         let h = text(&p, pos2(x, r.top() + 14.0), &k.name, 18.0, TEXT, w - if mark { 26.0 } else { 0.0 }, 1).y;
         let job = self.job(id).cloned();
         match job {
@@ -514,10 +538,12 @@ impl App {
                 text(&p, pos2(x, r.top() + 18.0 + h), &s, 14.5, DIM, w, 2);
                 let part = if let State::Going(s) = &j.state { s.percent } else { Some(0) };
                 let bar = Rect::from_min_size(pos2(x, r.bottom() - 22.0), vec2(w, 7.0));
-                progress(&p, bar, part.filter(|_| j.op != Op::Remove).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
+                progress(&p, bar, part.filter(|_| j.op != Op::Remove || j.source == Source::Pacman).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
             }
             None => {
-                text(&p, pos2(x, r.top() + 18.0 + h), &k.summary, 14.5, DIM, w, 3);
+                text(&p, pos2(x, r.top() + 18.0 + h), &k.summary, 14.5, DIM, w, 2);
+                let from = k.offers.iter().map(|o| o.source.name()).collect::<Vec<_>>().join(" · ");
+                line(&p, pos2(x, r.bottom() - 15.0), &from, 12.5, Color32::from_rgb(112, 120, 142), w);
             }
         }
         let c = pos2(r.right() - 24.0, r.top() + 26.0);
@@ -534,7 +560,7 @@ impl App {
             p.line_segment([c + vec2(0.0, 5.0), c - vec2(0.0, 5.0)], s);
             p.line_segment([c - vec2(4.0, 1.0), c - vec2(0.0, 5.0)], s);
             p.line_segment([c - vec2(-4.0, 1.0), c - vec2(0.0, 5.0)], s);
-        } else if self.installed.contains_key(id) {
+        } else if self.is_here(id) {
             tick(&p, c, 9.0, GOOD);
         }
         if on {
@@ -551,6 +577,9 @@ impl App {
             State::Waiting => t("Waits for its turn", "Ждёт очереди").into(),
             State::Going(s) => {
                 let what = match j.op {
+                    _ if j.source == Source::Pacman && s.stage == Stage::Ready => t("Getting ready", "Подготовка"),
+                    _ if j.source == Source::Pacman && s.stage == Stage::Download => t("Downloading", "Скачиваю"),
+                    Op::System => t("Updating", "Обновляю"),
                     Op::Install => t("Installing", "Устанавливаю"),
                     Op::Update => t("Updating", "Обновляю"),
                     Op::Remove => t("Removing", "Удаляю"),
@@ -559,7 +588,7 @@ impl App {
                 if let Some((a, b)) = s.part.filter(|p| p.1 > 1) {
                     out += &format!(" {a}/{b}");
                 }
-                if let Some(n) = s.percent.filter(|_| j.op != Op::Remove) {
+                if let Some(n) = s.percent.filter(|_| j.op != Op::Remove || j.source == Source::Pacman) {
                     out += &format!(" · {n}%");
                 }
                 if !s.speed.is_empty() {
@@ -569,7 +598,7 @@ impl App {
             }
             State::Done => match j.op {
                 Op::Install => t("Installed", "Установлено"),
-                Op::Update => t("Updated", "Обновлено"),
+                Op::Update | Op::System => t("Updated", "Обновлено"),
                 Op::Remove => t("Removed", "Удалено"),
             }
             .into(),
@@ -697,10 +726,10 @@ impl App {
     // ------------------------------------------------- installed, basket
 
     fn own(&mut self, ui: &mut Ui, area: Rect, sel: &mut Option<usize>, down: &mut Scroll) -> Option<String> {
-        let n = self.updates.len();
+        let n = self.newer();
         let (what, strong) = if n > 0 {
-            (format!("{} ({n})", t("Update all", "Обновить все")), true)
-        } else if self.checking {
+            (format!("{} ({n})", t("Update all", "Обновить всё")), true)
+        } else if self.checking > 0 {
             (t("Looking for updates…", "Ищу обновления…").to_owned(), false)
         } else {
             (t("Look for updates", "Проверить обновления").to_owned(), false)
@@ -712,17 +741,35 @@ impl App {
         if resp.clicked() {
             self.by_pad = false;
             *sel = None;
-            if n > 0 {
-                let all = self.updates.iter().map(|u| (u.clone(), Op::Update)).collect();
-                self.go(all);
-            } else {
-                self.check_updates();
-            }
+            self.ask_updates();
+        }
+        if self.packages() {
+            self.packages_button(ui, pos2(area.right() - PAD, r.center().y));
         }
         let rest = Rect::from_min_max(pos2(area.left(), r.bottom() + 6.0), area.max);
-        let ids = self.installed_ids();
-        let head = programs(ids.len());
+        let ids = self.installed_ids().to_vec();
+        let head = if self.all { format!("{}: {}", t("In all", "Всего"), ids.len()) } else { programs(ids.len()) };
         self.cards(ui, rest, &head, &ids, sel, down)
+    }
+
+    /// "Packages too", from its right end.
+    fn packages_button(&mut self, ui: &mut Ui, right: egui::Pos2) {
+        let p = ui.painter().clone();
+        let s = if self.all { t("Packages too", "И пакеты") } else { t("Programs only", "Только программы") };
+        let w = lay(&p, s, 15.0, TEXT, 300.0, 1).size().x + 58.0;
+        let b = Rect::from_min_size(pos2(right.x - w, right.y - 17.0), vec2(w, 34.0));
+        let resp = ui.interact(b, Id::new("packages"), Sense::click());
+        p.rect_filled(b, 17.0, if resp.hovered() { CARD_ON } else { CARD });
+        let c = pos2(b.left() + 20.0, right.y);
+        p.circle_stroke(c, 7.0, Stroke::new(2.0, if self.all { ACCENT } else { DIM }));
+        if self.all {
+            p.circle_filled(c, 3.5, ACCENT);
+        }
+        line(&p, pos2(b.left() + 36.0, right.y), s, 15.0, TEXT, w);
+        if resp.clicked() {
+            self.by_pad = false;
+            self.toggle_all();
+        }
     }
 
     fn basket_view(&mut self, ui: &mut Ui, area: Rect, sel: &mut usize, down: &mut Scroll) -> Option<String> {
@@ -789,7 +836,7 @@ impl App {
                     let Some(j) = self.jobs.iter().find(|j| j.n == *n).cloned() else { continue };
                     let (c, part) = match &j.state {
                         State::Waiting => (DIM, None),
-                        State::Going(s) => (TEXT, Some(s.percent.filter(|_| j.op != Op::Remove).map(|n| n as f32 / 100.0))),
+                        State::Going(s) => (TEXT, Some(s.percent.filter(|_| j.op != Op::Remove || j.source == Source::Pacman).map(|n| n as f32 / 100.0))),
                         State::Done => (GOOD, None),
                         State::Failed(_) => (BAD, None),
                     };
@@ -805,7 +852,7 @@ impl App {
 
     /// "Установить 3, удалить 1".
     fn sum(&self) -> String {
-        let n = |op: Op| self.basket.iter().filter(|b| b.1 == op).count();
+        let n = |op: Op| self.basket.iter().filter(|b| b.op == op).count();
         let parts = [(Op::Install, t("Install", "Установить")), (Op::Update, t("update", "обновить")), (Op::Remove, t("remove", "удалить"))];
         let s = parts.iter().filter(|x| n(x.0) > 0).map(|x| format!("{} {}", x.1, n(x.0))).collect::<Vec<_>>().join(", ");
         let mut c = s.chars();
@@ -817,7 +864,8 @@ impl App {
         let resp = ui.interact(r, Id::new(("row", id, r.top() as i32)), Sense::click());
         let p = ui.painter().clone();
         p.rect_filled(r, 14.0, if on || resp.hovered() { CARD_ON } else { CARD });
-        self.icon(&p, Rect::from_min_size(r.min + vec2(14.0, 11.0), vec2(50.0, 50.0)), id);
+        let at = Rect::from_min_size(r.min + vec2(14.0, 11.0), vec2(50.0, 50.0));
+        if id == SYSTEM { letter(&p, at, "↻", id) } else { self.icon(&p, at, id) }
         let x = r.left() + 80.0;
         line(&p, pos2(x, r.top() + 24.0), &self.name(id), 18.0, TEXT, r.width() - 100.0);
         let w = if bar.is_some() { r.width() * 0.45 } else { r.width() - 100.0 };
@@ -846,19 +894,27 @@ impl App {
         let veil = top.interact(all, Id::new("veil"), Sense::click());
         let w = 560.0f32.min(all.width() - 60.0);
         let title = lay(&p, &q.title, 24.0, TEXT, w - 56.0, 2);
-        let body = lay(&p, &q.text, 17.0, DIM, w - 56.0, 6);
-        let h = 28.0 + title.size().y + 12.0 + body.size().y + 26.0 + 48.0 + 26.0;
+        let words = if q.wait { format!("{}\n{}", q.text, t("Looking what goes along…", "Смотрю, что уйдёт вместе…")) } else { q.text.clone() };
+        let body = lay(&p, &words, 17.0, DIM, w - 56.0, 9);
+        let warn = lay(&p, &q.warn, 17.0, BAD, w - 56.0, 4);
+        let wh = if q.warn.is_empty() { 0.0 } else { warn.size().y + 10.0 };
+        let h = 28.0 + title.size().y + 12.0 + body.size().y + wh + 26.0 + 48.0 + 26.0;
         let r = Rect::from_center_size(all.center(), vec2(w, h));
         p.rect_filled(r, 20.0, BAR);
         let mut y = r.top() + 28.0;
         let th = title.size().y;
         p.galley(pos2(r.left() + 28.0, y), title, TEXT);
         y += th + 12.0;
+        let bh = body.size().y;
         p.galley(pos2(r.left() + 28.0, y), body, DIM);
+        if wh > 0.0 {
+            p.galley(pos2(r.left() + 28.0, y + bh + 10.0), warn, BAD);
+        }
         let y = r.bottom() - 74.0;
         let bw = (w - 56.0 - 14.0) / 2.0;
         let mut said = None;
-        for (i, name) in [t("Cancel", "Отмена"), q.yes].into_iter().enumerate() {
+        let names = if q.no { vec![t("I see", "Понятно")] } else { vec![t("Cancel", "Отмена"), q.yes] };
+        for (i, name) in names.into_iter().enumerate() {
             let b = Rect::from_min_size(pos2(r.left() + 28.0 + i as f32 * (bw + 14.0), y), vec2(bw, 48.0));
             let resp = top.interact(b, Id::new(("answer", i)), Sense::click());
             button(&p, b, name, false, q.on_yes == (i == 1), resp.hovered());

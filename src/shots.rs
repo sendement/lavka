@@ -51,14 +51,23 @@ fn walk() {
     });
     for _ in 0..400 {
         settle(&mut h, 1);
-        if h.state().cat.is_some() && !h.state().installed.is_empty() {
+        if h.state().cat.is_some() && h.state().installed.len() == 2 {
             break;
         }
     }
     assert!(h.state().cat.is_some(), "this machine has no catalogue");
     snap(&mut h, "01-home");
     // Two into the basket, one opened.
-    press(&mut h, &[Right, Select, Down, Down, Right, Right, Select]);
+    // (not installed ones: another would be asked about)
+    let new = |h: &H, row: usize| {
+        let a = h.state();
+        a.shelves[row].iter().position(|i| !a.is_here(i)).unwrap()
+    };
+    let (one, two) = (new(&h, 0), new(&h, 2));
+    press(&mut h, &vec![Right; one]);
+    press(&mut h, &[Select, Down, Down]);
+    press(&mut h, &vec![Right; two]);
+    press(&mut h, &[Select]);
     assert_eq!(h.state().basket.len(), 2);
     snap(&mut h, "02-home-basket");
     press(&mut h, &[Accept]);
@@ -102,6 +111,18 @@ fn walk() {
     // Installed.
     h.state_mut().to_tab(INSTALLED);
     snap(&mut h, "09-installed");
+    let few = h.state().installed_ids().len();
+    press(&mut h, &[View]);
+    assert!(h.state().installed_ids().len() >= few);
+    snap(&mut h, "09-packages");
+    press(&mut h, &[View]);
+    // Updating everything is asked about first.
+    if !h.state().news.is_empty() {
+        press(&mut h, &[Accept]);
+        assert!(h.state().ask.is_some() && h.state().jobs.is_empty());
+        snap(&mut h, "09-update");
+        press(&mut h, &[Back]);
+    }
     // The basket is done.
     press(&mut h, &[Menu]);
     assert_eq!((h.state().tab, h.state().lines()[0].clone()), (BASKET, Line::Apply));
@@ -148,8 +169,16 @@ fn first_start() {
         crate::fonts::install(&cc.egui_ctx);
         App::new(cc.egui_ctx.clone())
     });
+    for _ in 0..200 {
+        settle(&mut h, 1);
+        if h.state().cat.is_some() {
+            break;
+        }
+    }
     snap(&mut h, "20-empty");
-    assert!(h.state().shelves.iter().all(Vec::is_empty) && h.state().flatpak == Some(true));
+    // With pacman there is something to show, and Flathub is asked about.
+    let pacman = h.state().stores.is_some_and(|s| s.pacman);
+    assert_eq!((h.state().shelves.iter().all(Vec::is_empty), h.state().ask.is_some()), (!pacman, pacman));
     press(&mut h, &[Accept]);
     let t = std::time::Instant::now();
     while !h.state().idle() && t.elapsed() < Duration::from_secs(80) {
@@ -157,5 +186,93 @@ fn first_start() {
     }
     println!("catalogue in {:?}: {:?}", t.elapsed(), h.state().fetch_error);
     snap(&mut h, "21-filled");
-    assert!(h.state().cat.as_ref().unwrap().all.len() > 1000);
+    let flat = h.state().cat.as_ref().unwrap().all.iter().filter(|p| p.offer(crate::catalog::Source::Flatpak).is_some()).count();
+    assert!(flat > 1000, "{flat}");
+}
+
+/// Pacman for real, only in a throwaway virtual machine (one with the file
+/// /etc/lavka-vm, where polkit lets the user): cargo test real_pacman.
+#[test]
+#[ignore]
+fn real_pacman() {
+    use crate::app::Do;
+    use crate::catalog::Source;
+    assert!(std::path::Path::new("/etc/lavka-vm").exists(), "only in the virtual machine");
+    unsafe { std::env::set_var("LAVKA_NO_GAMEPAD", "1") };
+    crate::i18n::set_ru(true);
+    let mut a = App::new(egui::Context::default());
+    let mut seen: Vec<String> = Vec::new();
+    let mut wait = |a: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(a) {
+            a.pump();
+            for j in &a.jobs {
+                let s = format!("{} {:?} {:?}", j.id, j.op, j.state);
+                if !seen.contains(&s) {
+                    println!("  {s}");
+                    seen.push(s);
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(400), "{what}: waited too long");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("{what}: {:?}, {:?}", t.elapsed(), a.note.as_ref().map(|n| &n.0));
+    };
+    wait(&mut a, "read", &|a| a.cat.is_some() && a.installed.contains_key(&Source::Pacman) && a.checking == 0);
+    println!("{:?}, news {}, own {:?}", a.stores, a.news.len(), a.installed_ids());
+    let id = |a: &App, n: &str| a.pkg(&format!("pacman/{n}")).unwrap_or_else(|| panic!("no {n}")).id.clone();
+    let quiet = |a: &App| a.idle();
+    // Two by the basket: one transaction.
+    let names = std::env::var("LAVKA_TRY").unwrap_or_else(|_| "geany btop".into());
+    let ids: Vec<String> = names.split(' ').map(|n| id(&a, n)).collect();
+    ids.iter().for_each(|i| a.toggle_basket(i));
+    a.to_tab(BASKET);
+    a.handle(Accept);
+    wait(&mut a, "install", &quiet);
+    wait(&mut a, "seen as installed", &|a| ids.iter().all(|i| a.is_here(i)) || a.jobs.iter().any(|j| matches!(j.state, State::Failed(_))));
+    println!("{:?} {:?}", a.jobs, a.buttons(&ids[0]));
+    if std::env::var_os("LAVKA_ONLY").is_some() {
+        return;
+    }
+    assert!(a.buttons(&ids[0]).starts_with(&[Do::Open]));
+    // What must stay stays.
+    for n in ["pacman", "glibc", "zlib"] {
+        let i = id(&a, n);
+        a.press(&i, Do::Remove);
+        wait(&mut a, n, &|a| a.ask.as_ref().is_some_and(|q| !q.wait));
+        let q = a.ask.as_ref().unwrap();
+        println!("{n}: {}", q.text);
+        assert!(q.no);
+        a.handle(Right);
+        a.handle(Accept);
+        assert!(a.ask.is_none() && a.idle());
+    }
+    a.press(&ids[0], Do::Remove);
+    wait(&mut a, "plan", &|a| a.ask.as_ref().is_some_and(|q| !q.wait));
+    println!("{}", a.ask.as_ref().unwrap().text);
+    a.handle(Right);
+    a.handle(Accept);
+    wait(&mut a, "remove", &quiet);
+    wait(&mut a, "gone", &|a| !a.is_here(&ids[0]));
+    assert!(a.is_here(&ids[1]));
+    // Stopped while it downloads.
+    let big = id(&a, "blender");
+    a.press(&big, Do::Install);
+    wait(&mut a, "downloads", &|a| matches!(&a.jobs.last().unwrap().state, State::Going(s) if s.percent.is_some()));
+    let tab = a.tab;
+    a.press(&big, Do::Stop);
+    a.tab = tab;
+    wait(&mut a, "stop", &quiet);
+    println!("{:?}", a.jobs.last());
+    assert!(matches!(a.jobs.last().unwrap().state, State::Failed(_)));
+    assert!(!std::path::Path::new("/var/lib/pacman/db.lck").exists());
+    if !a.news.is_empty() {
+        a.ask_updates();
+        println!("{}", a.ask.as_ref().unwrap().text);
+        a.handle(Right);
+        a.handle(Accept);
+        wait(&mut a, "system", &quiet);
+        println!("{:?}", a.jobs.last());
+        assert_eq!(a.jobs.last().unwrap().state, State::Done);
+    }
 }

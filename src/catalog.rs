@@ -9,18 +9,35 @@ use std::sync::Arc;
 
 use quick_xml::events::Event;
 
-/// Which store a program is from. Nix comes next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+use crate::pacman::Info;
+
+/// Which store a program is from. Nix is to come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
+    Pacman,
     Flatpak,
 }
 
 impl Source {
     pub fn name(self) -> &'static str {
         match self {
+            Source::Pacman => "pacman",
             Source::Flatpak => "Flatpak",
         }
     }
+}
+
+/// Where a program can be taken from.
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub source: Source,
+    /// As it is called there: org.videolan.VLC, vlc.
+    pub id: String,
+    /// Flatpak's remote, pacman's repository.
+    pub from: String,
+    pub version: String,
+    /// To download and to keep, if the catalogue tells.
+    pub sizes: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -37,11 +54,13 @@ pub struct Shot {
 
 #[derive(Clone, Debug)]
 pub struct Pkg {
-    /// As its store calls it: org.videolan.VLC.
+    /// Flathub's name for it, if it is there (org.videolan.VLC), else
+    /// "pacman/name".
     pub id: String,
-    pub source: Source,
-    /// Flatpak's remote.
-    pub remote: String,
+    /// The one to take, unless told otherwise, first.
+    pub offers: Vec<Offer>,
+    /// Something people start, not a library or a part of another.
+    pub program: bool,
     pub name: String,
     pub summary: String,
     /// Paragraphs; a list's items begin with "• ".
@@ -49,12 +68,17 @@ pub struct Pkg {
     pub developer: String,
     pub license: String,
     pub home: String,
-    pub version: String,
     pub icon: Option<Art>,
     pub shots: Vec<Shot>,
     pub cats: Vec<String>,
     /// Lower case, for the search.
     pub words: String,
+}
+
+impl Pkg {
+    pub fn offer(&self, s: Source) -> Option<&Offer> {
+        self.offers.iter().find(|o| o.source == s)
+    }
 }
 
 #[derive(Default)]
@@ -65,7 +89,21 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn new(all: Vec<Pkg>) -> Self {
-        let by_id = all.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect();
+        let mut by_id: HashMap<String, usize> = all.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect();
+        for (i, p) in all.iter().enumerate() {
+            for o in &p.offers {
+                let k = if o.source == Source::Pacman { format!("pacman/{}", o.id) } else { o.id.clone() };
+                by_id.entry(k).or_insert(i);
+            }
+        }
+        // The shelves name programs as Flathub does.
+        for (id, name) in crate::picks::ALIKE {
+            if !by_id.contains_key(*id)
+                && let Some(&i) = by_id.get(&format!("pacman/{name}"))
+            {
+                by_id.insert(id.to_string(), i);
+            }
+        }
         Catalog { all: all.into_iter().map(Arc::new).collect(), by_id }
     }
 
@@ -174,7 +212,13 @@ fn program(c: &Node, remote: &str, icons: &Path, lang: &str) -> Option<Pkg> {
         return None;
     }
     // The component's own id may end with .desktop: the ref is what counts.
-    let id = c.all("bundle").find_map(|b| b.text.trim().strip_prefix("app/")?.split('/').next().map(str::to_owned))?;
+    // Arch's names a package instead.
+    let flat = c.all("bundle").find_map(|b| b.text.trim().strip_prefix("app/")?.split('/').next().map(str::to_owned));
+    let (source, at) = match flat {
+        Some(f) => (Source::Flatpak, f),
+        None => (Source::Pacman, c.one("pkgname").map(|p| p.text.trim().to_owned()).filter(|p| !p.is_empty())?),
+    };
+    let id = if source == Source::Flatpak { at.clone() } else { c.local("id", lang).trim_end_matches(".desktop").to_owned() };
     let name = c.local("name", lang);
     if name.is_empty() {
         return None;
@@ -198,13 +242,18 @@ fn program(c: &Node, remote: &str, icons: &Path, lang: &str) -> Option<Pkg> {
     let plain = |tag: &str| c.all(tag).find(|k| k.lang().is_none()).map(|k| k.text.trim()).unwrap_or_default().to_owned();
     let words = [plain("name"), plain("summary"), summary.clone(), list("keywords", "keyword").join(" "), id.clone()].join(" ").to_lowercase();
     Some(Pkg {
-        source: Source::Flatpak,
-        remote: remote.to_owned(),
+        offers: vec![Offer {
+            source,
+            id: at,
+            from: remote.to_owned(),
+            version: c.one("releases").and_then(|r| r.one("release")).and_then(|r| r.attr("version")).unwrap_or_default().to_owned(),
+            sizes: None,
+        }],
+        program: true,
         about: about(c, lang),
         developer: c.one("developer").map(|d| d.local("name", lang)).filter(|d| !d.is_empty()).unwrap_or_else(|| c.local("developer_name", lang)),
         license: plain("project_license"),
         home: c.all("url").find(|u| u.attr("type") == Some("homepage")).and_then(|u| web(&u.text)).unwrap_or_default(),
-        version: c.one("releases").and_then(|r| r.one("release")).and_then(|r| r.attr("version")).unwrap_or_default().to_owned(),
         icon: cached("128").or_else(|| cached("64")).or_else(remote_icon),
         name,
         summary,
@@ -284,7 +333,7 @@ pub fn own_icon(id: &str) -> Option<Art> {
 
 /// Every remote's catalogue in these folders. Of one program in a few of
 /// them, the newer catalogue's; Flathub before the rest.
-pub fn load(dirs: &[PathBuf], lang: &str) -> Catalog {
+pub fn load(dirs: &[PathBuf], lang: &str) -> Vec<Pkg> {
     let mut found: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
     for d in dirs {
         for r in std::fs::read_dir(d.join("appstream")).into_iter().flatten().flatten() {
@@ -315,7 +364,131 @@ pub fn load(dirs: &[PathBuf], lang: &str) -> Catalog {
             }
         }
     }
-    Catalog::new(all)
+    all
+}
+
+/// What Arch's package archlinux-appstream-data tells of its programs.
+pub fn arch(lang: &str) -> Vec<Pkg> {
+    let top = Path::new("/usr/share/swcatalog");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(top.join("xml")).into_iter().flatten().flatten().map(|f| f.path()).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(repo) = name.strip_suffix(".xml.gz") else { continue };
+        let Ok(file) = std::fs::File::open(&f) else { continue };
+        let icons = top.join("icons").join(format!("archlinux-arch-{repo}"));
+        out.extend(parse(BufReader::with_capacity(1 << 18, flate2::read::GzDecoder::new(file)), repo, &icons, lang));
+    }
+    out
+}
+
+/// Only letters and digits, small: "OBS Studio" and "obs-studio" are alike.
+fn plain(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// A package's name without what only tells of the build.
+fn stem(name: &str) -> String {
+    let mut n = name;
+    while let Some(s) = ["-desktop", "-bin", "-git", "-fresh", "-gtk", "-qt", "-client", "-studio-bin"].iter().find_map(|e| n.strip_suffix(e)) {
+        n = s;
+    }
+    plain(n)
+}
+
+/// The place of a site; on a forge with the project's path.
+fn site(url: &str) -> String {
+    let u = url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").to_lowercase();
+    let (host, path) = u.split_once('/').unwrap_or((&u, ""));
+    let shared = ["git", "code", "sourceforge.net", "apps.", "gnome.org", "kde.org", "elementary.io", "launchpad", "pypi", "freedesktop"].iter().any(|k| host.contains(k));
+    if shared && !path.is_empty() { format!("{host}/{}", path.trim_end_matches('/').trim_end_matches(".git")) } else { host.to_owned() }
+}
+
+/// One card for each program: Flathub's (or another remote's) and pacman's
+/// of the same are put together. `parts`: Arch's descriptions.
+pub fn merge(mut flat: Vec<Pkg>, parts: Vec<Pkg>, infos: Vec<Info>) -> Catalog {
+    if infos.is_empty() {
+        return Catalog::new(flat);
+    }
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, p) in flat.iter().enumerate() {
+        by_id.entry(p.id.to_lowercase()).or_insert(i);
+        by_name.entry(plain(&p.name)).or_default().push(i);
+    }
+    let sure: HashMap<&str, &str> = crate::picks::ALIKE.iter().map(|(id, name)| (*name, *id)).collect();
+    let mut descr: HashMap<String, Vec<Pkg>> = HashMap::new();
+    for p in parts {
+        descr.entry(p.offers[0].id.clone()).or_default().push(p);
+    }
+    // The plain ones first: "lutris-git" must not take the place of "lutris".
+    let mut infos = infos;
+    infos.sort_by_key(|i| if sure.contains_key(i.name.as_str()) { 0 } else { 1 + (stem(&i.name) != plain(&i.name)) as u8 });
+    let mut own = Vec::new();
+    for i in infos {
+        let mut mine = descr.remove(&i.name).unwrap_or_default();
+        let many = mine.len() > 1;
+        // Of a package with a few programs the one it is named after.
+        let near = |p: &Pkg| {
+            let (n, s) = (plain(&p.name), stem(&i.name));
+            (n == s) as u8 * 4 + p.id.to_lowercase().ends_with(&i.name) as u8 * 2 + by_id.contains_key(&p.id.to_lowercase()) as u8
+        };
+        mine.sort_by_key(|p| std::cmp::Reverse(near(p)));
+        let part = mine.into_iter().next();
+        let clear = part.as_ref().is_some_and(|p| !many || near(p) > 0);
+        let offer = Offer { source: Source::Pacman, id: i.name.clone(), from: i.repo.clone(), version: i.version.clone(), sizes: Some((i.download.clone(), i.size.clone())) };
+        let home = part.as_ref().map(|p| p.home.clone()).filter(|h| !h.is_empty()).unwrap_or(i.url.clone());
+        let same = sure
+            .get(i.name.as_str())
+            .and_then(|id| by_id.get(&id.to_lowercase()).copied())
+            .or_else(|| part.as_ref().filter(|_| clear).and_then(|p| by_id.get(&p.id.to_lowercase()).copied()))
+            .or_else(|| {
+                let s = stem(&i.name);
+                let names = [part.as_ref().filter(|_| clear).map(|p| plain(&p.name)), Some(s.clone())];
+                names.into_iter().flatten().flat_map(|n| by_name.get(&n).into_iter().flatten().map(move |f| (n.clone(), *f))).find_map(|(n, f)| {
+                    let there = [&home, &i.url].iter().any(|h| !h.is_empty() && site(h) == site(&flat[f].home));
+                    // Not by a common word alone: there are ten Calendars.
+                    let named = part.is_some() && s == n && n.len() > 3 && flat[f].id.to_lowercase().contains(&n) && !COMMON.contains(&n.as_str());
+                    (there || named).then_some(f)
+                })
+            })
+            .filter(|f| flat[*f].offer(Source::Pacman).is_none());
+        if let Some(f) = same {
+            let p = &mut flat[f];
+            p.words += &format!(" {}", i.name);
+            p.offers.insert(0, offer);
+            continue;
+        }
+        own.push(match part.filter(|_| clear) {
+            Some(p) => Pkg { id: format!("pacman/{}", i.name), offers: vec![offer], words: format!("{} {}", p.words, i.name), home, ..p },
+            None => bare(&i, offer),
+        });
+    }
+    flat.append(&mut own);
+    Catalog::new(flat)
+}
+
+/// Names that many programs have.
+const COMMON: &[&str] = &["calculator", "calendar", "camera", "music", "videos", "video", "photos", "tasks", "notes", "files", "terminal", "screenshot", "editor", "texteditor", "weather", "clock", "clocks", "maps", "contacts", "mines", "chess", "resources", "agenda", "mail"];
+
+/// A package nobody has described as a program.
+pub fn bare(i: &Info, offer: Offer) -> Pkg {
+    Pkg {
+        id: format!("pacman/{}", i.name),
+        offers: vec![offer],
+        program: false,
+        name: i.name.clone(),
+        summary: i.about.clone(),
+        about: vec![],
+        developer: String::new(),
+        license: i.license.clone(),
+        home: web(&i.url).unwrap_or_default(),
+        icon: None,
+        shots: vec![],
+        cats: vec![],
+        words: format!("{} {}", i.name, i.about).to_lowercase(),
+    }
 }
 
 #[cfg(test)]
@@ -350,7 +523,7 @@ pub mod tests {
         let p = &v[0];
         assert_eq!((p.name.as_str(), p.summary.as_str()), ("VLC", "Media & player"));
         assert_eq!(p.about, ["Plays all files.", "• One"]);
-        assert_eq!((p.developer.as_str(), p.version.as_str(), p.license.as_str()), ("VideoLAN", "3.0.21", "GPL-2.0+"));
+        assert_eq!((p.developer.as_str(), p.offers[0].version.as_str(), p.license.as_str()), ("VideoLAN", "3.0.21", "GPL-2.0+"));
         assert_eq!(p.home, "https://www.videolan.org/");
         // An icon's path never leads out of its folder.
         assert_eq!(p.icon, Some(Art::Url("https://x.org/i.png".into())));
@@ -368,12 +541,71 @@ pub mod tests {
         assert_eq!(v[1].about, ["Reader"]);
     }
 
+    #[test]
+    fn one_card_for_one_program() {
+        let info = |n: &str, url: &str| Info { name: n.into(), repo: "extra".into(), version: "1-1".into(), url: url.into(), ..Default::default() };
+        let card = |source, at: &str, id: &str, name: &str, home: &str| {
+            let o = Offer { source, id: at.into(), from: String::new(), version: String::new(), sizes: None };
+            Pkg { id: id.into(), name: name.into(), program: true, home: home.into(), ..bare(&info("x", ""), o) }
+        };
+        let flat = |id: &str, name: &str, home: &str| card(Source::Flatpak, id, id, name, home);
+        let part = |pkg: &str, id: &str, name: &str| card(Source::Pacman, pkg, id, name, "");
+        let c = merge(
+            vec![
+                flat("org.videolan.VLC", "VLC", "https://videolan.org"),
+                flat("org.gnome.Calendar", "Calendar", "https://apps.gnome.org/Calendar/"),
+                flat("net.sf.Geany", "Geany", "https://geany.org"),
+                flat("x.Nvtop", "nvtop", "https://github.com/a/nvtop"),
+                flat("y.Dup", "Dup", "https://github.com/b/dup"),
+            ],
+            vec![part("geany", "geany", "Geany"), part("pantheon-calendar", "io.elementary.calendar", "Calendar"), part("puzzles", "puzzles-map", "Map"), part("puzzles", "puzzles-net", "Net")],
+            vec![
+                info("vlc-git", "https://www.videolan.org/vlc/"),
+                info("geany-git", "https://geany.org"),
+                info("vlc", "https://www.videolan.org/vlc/"),
+                info("geany", ""),
+                info("pantheon-calendar", "https://github.com/elementary/calendar"),
+                info("puzzles", ""),
+                info("nvtop", "https://github.com/a/nvtop.git"),
+                info("dup", "https://github.com/other/dup"),
+            ],
+        );
+        let offers = |id: &str| c.get(id).unwrap().offers.iter().map(|o| o.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(offers("org.videolan.VLC"), ["vlc", "org.videolan.VLC"]);
+        assert_eq!(c.get("pacman/vlc").unwrap().id, "org.videolan.VLC");
+        assert_eq!(offers("net.sf.Geany")[0], "geany");
+        assert_eq!(c.get("pacman/vlc-git").unwrap().id, "pacman/vlc-git");
+        assert_eq!((offers("net.sf.Geany").len(), offers("x.Nvtop").len()), (2, 2));
+        // Alike only by a common name, or another project of that name.
+        assert_eq!((offers("org.gnome.Calendar").len(), offers("y.Dup").len()), (1, 1));
+        assert_eq!(c.get("pacman/pantheon-calendar").unwrap().name, "Calendar");
+        // Forty games in a package are not one of them.
+        assert_eq!(c.get("pacman/puzzles").unwrap().name, "puzzles");
+        // The shelves without Flathub.
+        let c = merge(vec![], vec![], vec![info("steam", "")]);
+        assert_eq!(c.get("com.valvesoftware.Steam").unwrap().id, "pacman/steam");
+    }
+
     /// This machine's real catalogue: `cargo test real -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn real_catalogue() {
         let t = std::time::Instant::now();
-        let c = load(&flatpak_dirs(), "ru");
+        let (flat, parts, infos) = (load(&flatpak_dirs(), "ru"), arch("ru"), crate::pacman::all());
+        println!("read in {:?}: {} {} {}", t.elapsed(), flat.len(), parts.len(), infos.len());
+        let only = merge(Vec::new(), arch("ru"), infos.clone());
+        for s in crate::picks::SHELVES {
+            println!("  without Flathub {}: {} chosen", s.en, s.chosen(&only).len());
+        }
+        let t = std::time::Instant::now();
+        let c = merge(flat, parts, infos);
+        println!("merged in {:?}", t.elapsed());
+        let two: Vec<_> = c.all.iter().filter(|p| p.offers.len() > 1).collect();
+        println!("{} in both; {} programs of pacman only", two.len(), c.all.iter().filter(|p| p.program && p.offers.len() == 1 && p.offers[0].source == Source::Pacman).count());
+        let odd: Vec<_> = two.iter().filter(|p| plain(&p.name) != stem(&p.offers[0].id)).map(|p| format!("{}={}", p.id, p.offers[0].id)).collect();
+        let git: Vec<_> = two.iter().filter(|p| ["-git", "-bin"].iter().any(|e| p.offers[0].id.ends_with(e))).map(|p| p.offers[0].id.as_str()).collect();
+        println!("builds: {git:?}");
+        println!("named otherwise {}: {}", odd.len(), odd.join(" "));
         println!("{} programs in {:?}", c.all.len(), t.elapsed());
         println!("without an icon: {}, a summary: {}", c.all.iter().filter(|p| p.icon.is_none()).count(), c.all.iter().filter(|p| p.summary.is_empty()).count());
         for s in crate::picks::SHELVES {

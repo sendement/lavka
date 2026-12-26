@@ -1,30 +1,68 @@
 //! What the program knows and what each button does; `ui` draws it.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
-use crate::catalog::{self, Catalog, Pkg, Source};
-use crate::flatpak::{self, Installed, Op, Step};
+use crate::catalog::{self, Art, Catalog, Offer, Pkg, Source};
 use crate::i18n::{self, t};
 use crate::images::Images;
 use crate::input::{Action, Input, PadKind};
 use crate::osk::Osk;
-use crate::{picks, search};
+use crate::pacman::{self, New, Own, Plan};
+use crate::work::{self, Op, Stage, Step};
+use crate::{desktop, flatpak, picks, search};
+
+/// An installed one, of whatever store.
+#[derive(Clone, Debug, Default)]
+pub struct Installed {
+    pub name: String,
+    pub about: String,
+    pub version: String,
+    pub size: String,
+    /// Flatpak: for everyone on this computer.
+    pub system: bool,
+    /// The user asked for it (else it came with another).
+    pub chosen: bool,
+    /// Started from the menu.
+    pub launcher: Option<PathBuf>,
+    pub icon: Option<Art>,
+}
+
+type InstalledBy = HashMap<String, Installed>;
+
+/// What the computer has for installing programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stores {
+    pub pacman: bool,
+    pub flatpak: bool,
+}
+
+/// To be done to one program: its card, from which store, what.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Want {
+    pub id: String,
+    pub source: Source,
+    pub op: Op,
+}
 
 pub enum Msg {
-    Flatpak(bool),
+    Stores(Stores),
     Catalog(Catalog),
-    Installed(HashMap<String, Installed>),
+    Installed(Source, InstalledBy),
     Updates(Option<Vec<String>>),
+    News(Option<Vec<New>>),
     Sizes(String, Option<(String, String)>),
     /// The catalogue is being fetched, or how that ended.
     Fetch(Option<Result<(), String>>),
-    Began(u64),
-    Step(u64, Step),
-    Ended(u64, Result<(), String>),
+    /// What would go, for the question of this number.
+    Plan(u64, Result<Plan, String>),
+    Began(Vec<u64>),
+    Step(Vec<u64>, Step),
+    Ended(Vec<u64>, Result<(), String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +77,7 @@ pub enum State {
 pub struct Job {
     pub n: u64,
     pub id: String,
+    pub source: Source,
     pub op: Op,
     pub state: State,
 }
@@ -49,12 +88,16 @@ impl Job {
     }
 }
 
+/// The card of the system's own update.
+pub const SYSTEM: &str = "system";
+
+/// Of pacman's a few go in one: one password, one transaction.
 struct Order {
-    n: u64,
-    id: String,
+    jobs: Vec<u64>,
+    source: Source,
     op: Op,
-    remote: String,
-    system: bool,
+    /// As the store calls them, from where, for everyone.
+    what: Vec<(String, String, bool)>,
 }
 
 /// A scrolled place: where it is and where it goes.
@@ -97,11 +140,20 @@ pub const BASKET: usize = 3;
 
 /// A question before something is done.
 pub struct Ask {
+    pub n: u64,
     pub title: String,
     pub text: String,
     pub yes: &'static str,
     pub on_yes: bool,
-    pub then: Vec<(String, Op)>,
+    /// Still finding out what it leads to.
+    pub wait: bool,
+    /// It cannot be done: only to be read.
+    pub no: bool,
+    /// In red: what it may break.
+    pub warn: String,
+    then: Vec<Want>,
+    /// It is about connecting Flathub.
+    flathub: bool,
 }
 
 /// What a page's button does.
@@ -114,6 +166,8 @@ pub enum Do {
     Basket,
     Stop,
     Site,
+    /// The other store it can be taken from.
+    Other,
 }
 
 /// Lines of the basket's screen.
@@ -133,24 +187,34 @@ pub struct App {
     orders: Sender<Order>,
     pub images: Images,
 
-    pub flatpak: Option<bool>,
+    pub stores: Option<Stores>,
     pub cat: Option<Arc<Catalog>>,
     /// Fetching the catalogue; how it failed.
     pub fetching: bool,
     freshened: bool,
     pub fetch_error: Option<String>,
     pub shelves: Vec<Vec<String>>,
-    pub installed: HashMap<String, Installed>,
+    pub installed: HashMap<Source, InstalledBy>,
     /// Installed ones that no catalogue has.
     extra: HashMap<String, Arc<Pkg>>,
+    /// Flatpak's with something newer.
     pub updates: Vec<String>,
-    pub checking: bool,
+    /// The system's packages with something newer.
+    pub news: Vec<New>,
+    /// Packages too, not only programs.
+    pub all: bool,
+    /// The store chosen on a program's page.
+    picked: HashMap<String, Source>,
+    own: Vec<String>,
+    /// Stores asked for updates that have not answered yet.
+    pub checking: u8,
     pub sizes: HashMap<String, Option<(String, String)>>,
     sizes_asked: HashSet<String>,
 
-    pub basket: Vec<(String, Op)>,
+    pub basket: Vec<Want>,
     pub jobs: Vec<Job>,
-    next_job: u64,
+    /// Numbers for jobs and questions.
+    next: u64,
 
     pub tab: usize,
     /// Each tab's own way in: its first screen, then what was opened.
@@ -186,7 +250,7 @@ impl App {
             pad,
             orders,
             ctx,
-            flatpak: None,
+            stores: None,
             cat: None,
             fetching: false,
             freshened: false,
@@ -195,12 +259,16 @@ impl App {
             installed: HashMap::new(),
             extra: HashMap::new(),
             updates: Vec::new(),
-            checking: false,
+            news: Vec::new(),
+            all: false,
+            picked: HashMap::new(),
+            own: Vec::new(),
+            checking: 0,
             sizes: HashMap::new(),
             sizes_asked: HashSet::new(),
             basket: Vec::new(),
             jobs: Vec::new(),
-            next_job: 1,
+            next: 1,
             tab: HOME,
             tabs: [
                 vec![View::Home { row: 0, cols: vec![0; picks::SHELVES.len()], down: Scroll::default(), side: vec![Scroll::default(); picks::SHELVES.len()] }],
@@ -234,37 +302,38 @@ impl App {
     }
 
     fn read_all(&self) {
-        let lang = if i18n::ru() { "ru" } else { "en" };
-        self.bg(move |say| say(Msg::Catalog(catalog::load(&catalog::flatpak_dirs(), lang))));
         self.bg(|say| {
-            let there = flatpak::there();
-            say(Msg::Flatpak(there));
-            if there {
-                say(Msg::Installed(flatpak::installed()));
-                say(Msg::Updates(flatpak::updates()));
-            }
+            let stores = Stores { pacman: pacman::there(), flatpak: flatpak::there() };
+            say(Msg::Stores(stores));
+            say(Msg::Catalog(read_catalogue(stores)));
         });
         std::thread::spawn(crate::images::tidy);
     }
 
+    fn read_installed(&self, s: Source) {
+        self.bg(move |say| say(Msg::Installed(s, read_installed(s))));
+    }
+
     pub fn check_updates(&mut self) {
-        if !self.checking {
-            self.checking = true;
+        let Some(s) = self.stores.filter(|_| self.checking == 0) else { return };
+        if s.flatpak {
+            self.checking += 1;
             self.bg(|say| say(Msg::Updates(flatpak::updates())));
+        }
+        if s.pacman {
+            self.checking += 1;
+            self.bg(|say| say(Msg::News(pacman::updates())));
         }
     }
 
     pub fn fetch(&mut self) {
-        if self.fetching || self.flatpak != Some(true) {
-            return;
-        }
+        let Some(stores) = self.stores.filter(|s| s.flatpak && !self.fetching) else { return };
         self.fetching = true;
         self.fetch_error = None;
-        let lang = if i18n::ru() { "ru" } else { "en" };
         self.bg(move |say| {
             let r = flatpak::fetch_catalogue(&mut |_| {});
             if r.is_ok() {
-                say(Msg::Catalog(catalog::load(&catalog::flatpak_dirs(), lang)));
+                say(Msg::Catalog(read_catalogue(stores)));
             }
             say(Msg::Fetch(Some(r)));
         });
@@ -272,13 +341,34 @@ impl App {
 
     /// Once a run, behind the scenes: a catalogue older than a day.
     fn freshen(&mut self) {
-        if self.freshened || self.cat.is_none() || self.flatpak != Some(true) {
+        if self.freshened || self.cat.is_none() || !self.stores.is_some_and(|s| s.flatpak) {
             return;
         }
         self.freshened = true;
-        if !flatpak::dry() && catalog::stale(Duration::from_secs(24 * 3600)) {
+        let without = self.cat.as_ref().is_some_and(|c| !c.all.is_empty() && !c.all.iter().any(|p| p.offer(Source::Flatpak).is_some()));
+        if without {
+            return self.offer_flathub();
+        }
+        if !work::dry() && catalog::stale(Duration::from_secs(24 * 3600)) {
             self.fetch();
         }
+    }
+
+    /// Flatpak is there, but nothing to take by it. Asked once a month.
+    fn offer_flathub(&mut self) {
+        let Some(f) = crate::images::cache_root().map(|d| d.join("flathub-asked")) else { return };
+        let asked = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if asked.is_some_and(|t| t < Duration::from_secs(30 * 24 * 3600)) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+        let _ = std::fs::write(&f, "");
+        let n = self.number();
+        let text = t(
+            "It has three thousand programs more. Lavka will connect it for you alone, without a password, and download its list.",
+            "Там ещё около трёх тысяч программ. Lavka подключит его только для вас, без пароля, и скачает список.",
+        );
+        self.ask = Some(Ask { n, title: t("Connect Flathub?", "Подключить Flathub?").into(), text: text.into(), yes: t("Connect", "Подключить"), on_yes: true, wait: false, no: false, warn: String::new(), then: vec![], flathub: true });
     }
 
     // ------------------------------------------------------ what is known
@@ -288,11 +378,14 @@ impl App {
     }
 
     pub fn name(&self, id: &str) -> String {
+        if id == SYSTEM {
+            return t("System update", "Обновление системы").into();
+        }
         self.pkg(id).map_or_else(|| id.to_owned(), |p| p.name.clone())
     }
 
     pub fn wanted(&self, id: &str) -> Option<Op> {
-        self.basket.iter().find(|b| b.0 == id).map(|b| b.1)
+        self.basket.iter().find(|b| b.id == id).map(|b| b.op)
     }
 
     /// Its work that waits or goes on.
@@ -300,32 +393,86 @@ impl App {
         self.jobs.iter().rev().find(|j| j.id == id && j.active())
     }
 
+    pub fn here(&self, id: &str, s: Source) -> Option<&Installed> {
+        self.installed.get(&s)?.get(&self.pkg(id)?.offer(s)?.id)
+    }
+
+    pub fn is_here(&self, id: &str) -> bool {
+        self.pkg(id).is_some_and(|p| p.offers.iter().any(|o| self.installed.get(&o.source).is_some_and(|i| i.contains_key(&o.id))))
+    }
+
+    /// The store its page is about: as chosen, else where it is installed
+    /// from, else the first.
+    pub fn offer(&self, id: &str) -> Option<Offer> {
+        let p = self.pkg(id)?;
+        let picked = self.picked.get(id).and_then(|s| p.offer(*s));
+        let own = || p.offers.iter().find(|o| self.installed.get(&o.source).is_some_and(|i| i.contains_key(&o.id)));
+        picked.or_else(own).or(p.offers.first()).cloned()
+    }
+
     pub fn has_update(&self, id: &str) -> bool {
-        self.updates.binary_search_by(|u| u.as_str().cmp(id)).is_ok()
+        self.pkg(id).is_some_and(|p| {
+            p.offers.iter().any(|o| match o.source {
+                Source::Flatpak => self.updates.contains(&o.id),
+                Source::Pacman => self.news.iter().any(|n| n.name == o.id),
+            })
+        })
+    }
+
+    /// How many the button "update all" is about.
+    pub fn newer(&self) -> usize {
+        self.updates.len() + self.news.len()
     }
 
     /// The installed ones: with updates first, then by name.
-    pub fn installed_ids(&self) -> Vec<String> {
-        let mut v: Vec<(bool, String, String)> =
-            self.installed.keys().map(|id| (!self.has_update(id), self.name(id).to_lowercase(), id.clone())).collect();
+    pub fn installed_ids(&self) -> &[String] {
+        &self.own
+    }
+
+    fn list_own(&mut self) {
+        let mut v: Vec<(bool, String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (s, all) in &self.installed {
+            for (name, i) in all {
+                let key = if *s == Source::Pacman { format!("pacman/{name}") } else { name.clone() };
+                let Some(p) = self.pkg(&key) else { continue };
+                let shown = *s == Source::Flatpak || (p.program || i.launcher.is_some()) && (i.chosen || self.all) || i.chosen && self.all;
+                if shown && seen.insert(p.id.clone()) {
+                    v.push((!self.has_update(&p.id), p.name.to_lowercase(), p.id.clone()));
+                }
+            }
+        }
         v.sort();
-        v.into_iter().map(|x| x.2).collect()
+        self.own = v.into_iter().map(|x| x.2).collect();
+    }
+
+    pub fn toggle_all(&mut self) {
+        self.all = !self.all;
+        self.list_own();
+        self.find();
     }
 
     pub fn buttons(&self, id: &str) -> Vec<Do> {
         let mut v = Vec::new();
+        let (Some(p), Some(o)) = (self.pkg(id), self.offer(id)) else { return v };
         if self.job(id).is_some() {
             v.push(Do::Stop);
-        } else if self.installed.contains_key(id) {
-            v.push(Do::Open);
-            if self.has_update(id) {
+        } else if let Some(i) = self.here(id, o.source) {
+            if o.source == Source::Flatpak || i.launcher.is_some() {
+                v.push(Do::Open);
+            }
+            // Pacman's go with the whole system only.
+            if self.updates.contains(&o.id) && o.source == Source::Flatpak {
                 v.push(Do::Update);
             }
             v.push(Do::Remove);
         } else {
             v.extend([Do::Install, Do::Basket]);
         }
-        if self.pkg(id).is_some_and(|p| !p.home.is_empty()) {
+        if p.offers.len() > 1 && self.job(id).is_none() {
+            v.push(Do::Other);
+        }
+        if !p.home.is_empty() {
             v.push(Do::Site);
         }
         v
@@ -335,7 +482,7 @@ impl App {
         let mut v = Vec::new();
         if !self.basket.is_empty() {
             v.push(Line::Apply);
-            v.extend(self.basket.iter().map(|b| Line::Want(b.0.clone())));
+            v.extend(self.basket.iter().map(|b| Line::Want(b.id.clone())));
         }
         v.extend(self.jobs.iter().rev().map(|j| Line::Job(j.n)));
         if self.jobs.iter().any(|j| !j.active()) {
@@ -383,9 +530,15 @@ impl App {
 
     pub fn hear(&mut self, m: Msg) {
         match m {
-            Msg::Flatpak(b) => {
-                self.flatpak = Some(b);
-                self.freshen();
+            Msg::Stores(s) => {
+                self.stores = Some(s);
+                if s.flatpak {
+                    self.read_installed(Source::Flatpak);
+                }
+                if s.pacman {
+                    self.read_installed(Source::Pacman);
+                }
+                self.check_updates();
             }
             Msg::Catalog(c) => {
                 self.shelves = picks::SHELVES
@@ -416,48 +569,71 @@ impl App {
                     }
                 }
             }
-            Msg::Installed(m) => {
-                self.installed = m;
-                self.updates.retain(|u| self.installed.contains_key(u));
+            Msg::Installed(s, m) => {
+                self.installed.insert(s, m);
                 self.extras();
             }
             Msg::Updates(u) => {
-                self.checking = false;
-                if let Some(mut u) = u {
-                    u.retain(|u| self.installed.contains_key(u));
+                self.checking = self.checking.saturating_sub(1);
+                if let Some(u) = u {
                     self.updates = u;
+                    self.list_own();
                 }
             }
+            Msg::News(n) => {
+                self.checking = self.checking.saturating_sub(1);
+                if let Some(n) = n {
+                    self.news = n;
+                    self.list_own();
+                }
+            }
+            Msg::Plan(n, r) => self.planned(n, r),
             Msg::Sizes(id, s) => {
                 self.sizes.insert(id, s);
             }
             Msg::Fetch(r) => {
                 self.fetching = false;
+                if let Some(Err(e)) = &r {
+                    self.say(format!("Flathub: {e}"));
+                }
                 self.fetch_error = r.and_then(Result::err);
             }
-            Msg::Began(n) => self.set(n, State::Going(Step::default())),
-            Msg::Step(n, s) => self.set(n, State::Going(s)),
-            Msg::Ended(n, r) => {
-                let Some(j) = self.jobs.iter().find(|j| j.n == n).cloned() else { return };
-                match r {
-                    Ok(()) => {
-                        self.set(n, State::Done);
-                        let name = self.name(&j.id);
-                        self.updates.retain(|u| *u != j.id);
-                        self.say(match j.op {
-                            Op::Install => format!("{}: {name}", t("Installed", "Установлено")),
-                            Op::Update => format!("{}: {name}", t("Updated", "Обновлено")),
-                            Op::Remove => format!("{}: {name}", t("Removed", "Удалено")),
-                        });
-                    }
-                    Err(e) => {
-                        self.say(format!("{}: {e}", self.name(&j.id)));
-                        self.set(n, State::Failed(e));
-                    }
+            Msg::Began(n) => n.iter().for_each(|n| self.set(*n, State::Going(Step::default()))),
+            Msg::Step(n, s) => n.iter().for_each(|n| self.set(*n, State::Going(s.clone()))),
+            Msg::Ended(all, r) => self.ended(all, r),
+        }
+    }
+
+    fn ended(&mut self, all: Vec<u64>, r: Result<(), String>) {
+        let jobs: Vec<Job> = self.jobs.iter().filter(|j| all.contains(&j.n)).cloned().collect();
+        let Some(first) = jobs.first().cloned() else { return };
+        let names = jobs.iter().map(|j| self.name(&j.id)).collect::<Vec<_>>().join(", ");
+        for n in all {
+            self.set(n, r.clone().map_or_else(State::Failed, |_| State::Done));
+        }
+        match r {
+            Ok(()) => {
+                self.updates.retain(|u| !jobs.iter().any(|j| j.source == Source::Flatpak && j.id == *u));
+                if first.op == Op::System && !work::dry() {
+                    self.news.clear();
                 }
-                if !flatpak::dry() {
-                    self.bg(|say| say(Msg::Installed(flatpak::installed())));
-                }
+                self.say(match first.op {
+                    Op::Install => format!("{}: {names}", t("Installed", "Установлено")),
+                    Op::Update => format!("{}: {names}", t("Updated", "Обновлено")),
+                    Op::Remove => format!("{}: {names}", t("Removed", "Удалено")),
+                    Op::System if pacman::restart_wanted() => t("The system is updated. Restart the computer: the kernel is new", "Система обновлена. Перезагрузите компьютер: сменилось ядро").into(),
+                    Op::System => t("The system is updated", "Система обновлена").into(),
+                });
+            }
+            Err(e) => self.say(format!("{names}: {e}")),
+        }
+        if !work::dry() {
+            self.read_installed(first.source);
+            // The versions on offer are others now.
+            if first.op == Op::System
+                && let Some(s) = self.stores
+            {
+                self.bg(move |say| say(Msg::Catalog(read_catalogue(s))));
             }
         }
     }
@@ -470,34 +646,37 @@ impl App {
 
     /// Something to show for the installed that no catalogue knows.
     fn extras(&mut self) {
-        self.extra = self
-            .installed
-            .iter()
-            .filter(|(id, _)| self.cat.as_ref().is_none_or(|c| c.get(id).is_none()))
-            .map(|(id, i)| {
+        self.extra.clear();
+        for (s, all) in &self.installed {
+            for (name, i) in all {
+                let id = if *s == Source::Pacman { format!("pacman/{name}") } else { name.clone() };
+                if self.cat.as_ref().is_some_and(|c| c.get(&id).is_some()) {
+                    continue;
+                }
+                let from = if *s == Source::Pacman { t("AUR or by hand", "AUR или вручную") } else { "" };
                 let p = Pkg {
-                    id: id.clone(),
-                    source: Source::Flatpak,
-                    remote: String::new(),
-                    name: if i.name.is_empty() { id.clone() } else { i.name.clone() },
-                    summary: t("Not from the store", "Не из магазина").into(),
+                    offers: vec![Offer { source: *s, id: name.clone(), from: from.into(), version: i.version.clone(), sizes: None }],
+                    program: i.launcher.is_some() || *s == Source::Flatpak,
+                    name: if i.name.is_empty() { name.clone() } else { i.name.clone() },
+                    summary: if i.about.is_empty() { t("Not from the store", "Не из магазина").into() } else { i.about.clone() },
                     about: vec![],
                     developer: String::new(),
                     license: String::new(),
                     home: String::new(),
-                    version: i.version.clone(),
-                    icon: catalog::own_icon(id),
+                    icon: i.icon.clone(),
                     shots: vec![],
                     cats: vec![],
                     words: String::new(),
+                    id: id.clone(),
                 };
-                (id.clone(), Arc::new(p))
-            })
-            .collect();
+                self.extra.insert(id, Arc::new(p));
+            }
+        }
+        self.list_own();
     }
 
     pub fn find(&mut self) {
-        self.hits = self.cat.as_ref().map(|c| search::find(c, &self.query)).unwrap_or_default();
+        self.hits = self.cat.as_ref().map(|c| search::find(c, &self.query, self.all)).unwrap_or_default();
         if let Some(View::Search { sel, down }) = self.tabs[SEARCH].first_mut() {
             *sel = None;
             *down = Scroll::default();
@@ -506,85 +685,169 @@ impl App {
 
     // -------------------------------------------------------- doing things
 
-    pub fn order(&mut self, id: &str, op: Op) {
-        if self.job(id).is_some() {
-            return;
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Sends the wishes to work: each of Flatpak's by itself, pacman's
+    /// together.
+    pub fn go(&mut self, all: Vec<Want>) {
+        let mut packs: Vec<Order> = Vec::new();
+        for w in all {
+            self.basket.retain(|b| b.id != w.id);
+            if self.job(&w.id).is_some() {
+                continue;
+            }
+            let what = if w.op == Op::System {
+                None
+            } else {
+                let Some(o) = self.pkg(&w.id).and_then(|p| p.offer(w.source).cloned()) else { continue };
+                let there = self.here(&w.id, w.source);
+                // Already so: nothing to do.
+                if (w.op == Op::Install) == there.is_some() {
+                    continue;
+                }
+                let system = there.is_some_and(|i| i.system);
+                Some((o.id, o.from, system))
+            };
+            let n = self.number();
+            self.jobs.push(Job { n, id: w.id, source: w.source, op: w.op, state: State::Waiting });
+            match packs.iter_mut().find(|p| p.source == Source::Pacman && w.source == Source::Pacman && p.op == w.op) {
+                Some(p) => {
+                    p.jobs.push(n);
+                    p.what.extend(what);
+                }
+                None => packs.push(Order { jobs: vec![n], source: w.source, op: w.op, what: what.into_iter().collect() }),
+            }
         }
-        let there = self.installed.get(id);
-        // Already so: nothing to do.
-        if (op == Op::Install) == there.is_some() {
-            return;
+        for p in packs {
+            let _ = self.orders.send(p);
         }
-        let Some(p) = self.pkg(id) else { return };
-        let n = self.next_job;
-        self.next_job += 1;
-        self.jobs.push(Job { n, id: id.into(), op, state: State::Waiting });
-        let system = there.is_some_and(|i| i.system);
-        let _ = self.orders.send(Order { n, id: id.into(), op, remote: p.remote.clone(), system });
+    }
+
+    fn want(&self, id: &str, op: Op) -> Option<Want> {
+        Some(Want { id: id.into(), source: self.offer(id)?.source, op })
     }
 
     pub fn toggle_basket(&mut self, id: &str) {
-        if let Some(i) = self.basket.iter().position(|b| b.0 == id) {
+        if let Some(i) = self.basket.iter().position(|b| b.id == id) {
             self.basket.remove(i);
             return;
         }
-        if self.job(id).is_some() {
-            return;
-        }
-        let op = match (self.installed.contains_key(id), self.has_update(id)) {
+        let Some(o) = self.offer(id).filter(|_| self.job(id).is_none()) else { return };
+        let op = match (self.here(id, o.source).is_some(), o.source == Source::Flatpak && self.updates.contains(&o.id)) {
             (false, _) => Op::Install,
             (true, true) => Op::Update,
             (true, false) => Op::Remove,
         };
-        self.basket.push((id.into(), op));
+        self.basket.extend(self.want(id, op));
     }
 
     fn apply(&mut self) {
-        let all = std::mem::take(&mut self.basket);
-        let gone: Vec<String> = all.iter().filter(|b| b.1 == Op::Remove).map(|b| self.name(&b.0)).collect();
-        if gone.is_empty() {
-            self.go(all);
-        } else {
-            self.basket = all.clone();
-            self.ask = Some(Ask {
-                title: t("Remove these too?", "Среди них есть удаление").into(),
-                text: format!("{}: {}", t("Will be removed", "Будет удалено"), gone.join(", ")),
-                yes: t("Go on", "Продолжить"),
-                on_yes: false,
-                then: all,
-            });
+        let all = self.basket.clone();
+        if all.iter().any(|b| b.op == Op::Remove) { self.ask_removal(all) } else { self.go(all) }
+    }
+
+    /// Asks about what goes, and with pacman first finds out what goes along.
+    fn ask_removal(&mut self, then: Vec<Want>) {
+        let gone: Vec<Want> = then.iter().filter(|w| w.op == Op::Remove).cloned().collect();
+        let n = self.number();
+        let title = match (&gone[..], then.len()) {
+            ([one], 1) => format!("{} {}?", t("Remove", "Удалить"), self.name(&one.id)),
+            _ => t("Remove these too?", "Среди них есть удаление").into(),
+        };
+        let mut text = String::new();
+        if then.len() > 1 {
+            let names: Vec<String> = gone.iter().map(|w| self.name(&w.id)).collect();
+            text = format!("{}: {}. ", t("Will be removed", "Будет удалено"), names.join(", "));
+        }
+        text += t("Settings and files of yours stay.", "Ваши настройки и файлы останутся.");
+        let names: Vec<String> = gone.iter().filter(|w| w.source == Source::Pacman).filter_map(|w| Some(self.pkg(&w.id)?.offer(w.source)?.id.clone())).collect();
+        let wait = !names.is_empty();
+        if wait {
+            self.bg(move |say| say(Msg::Plan(n, pacman::plan(&names))));
+        }
+        self.ask = Some(Ask { n, title, text, yes: t("Remove", "Удалить"), on_yes: false, wait, no: false, warn: String::new(), then, flathub: false });
+    }
+
+    fn planned(&mut self, n: u64, r: Result<Plan, String>) {
+        let Some(q) = self.ask.as_mut().filter(|q| q.n == n) else { return };
+        q.wait = false;
+        match r {
+            Err(e) => {
+                q.no = true;
+                q.on_yes = false;
+                q.text = e;
+            }
+            Ok(p) => {
+                if !p.along.is_empty() {
+                    let more = if p.along.len() > 12 { format!(" {} {}", t("and more:", "и ещё"), p.along.len() - 12) } else { String::new() };
+                    q.text += &format!("\n{}: {}{more}.", t("No longer needed, go along", "Вместе уйдёт ненужное другим"), p.along[..p.along.len().min(12)].join(", "));
+                }
+                q.text += &format!("\n{}: {}.", t("Frees", "Освободится"), human(p.bytes));
+                if !p.serious.is_empty() {
+                    q.warn = format!("{}: {}", t("The desktop, sound or network may stop working", "Может перестать работать рабочий стол, звук или сеть"), p.serious.join(", "));
+                }
+            }
         }
     }
 
-    pub fn go(&mut self, all: Vec<(String, Op)>) {
-        for (id, op) in all {
-            self.basket.retain(|b| b.0 != id);
-            self.order(&id, op);
+    /// Everything with something newer: the system whole, Flatpak's.
+    pub fn ask_updates(&mut self) {
+        if self.newer() == 0 {
+            return self.check_updates();
         }
+        let mut then: Vec<Want> = self.updates.iter().filter_map(|u| Some(Want { id: self.pkg(u)?.id.clone(), source: Source::Flatpak, op: Op::Update })).collect();
+        if self.news.is_empty() {
+            return self.go(then);
+        }
+        then.insert(0, Want { id: SYSTEM.into(), source: Source::Pacman, op: Op::System });
+        let mut text = format!("{}: {}.", t("Packages of the system", "Пакетов системы"), self.news.len());
+        if !self.updates.is_empty() {
+            text += &format!(" Flatpak: {}.", self.updates.len());
+        }
+        if self.news.iter().any(|n| n.name.starts_with("linux-cachyos") || matches!(n.name.as_str(), "linux" | "linux-lts" | "linux-zen")) {
+            text += t("\nThe kernel is among them: restart after it.", "\nСреди них ядро: после обновления нужна перезагрузка.");
+        }
+        text += t("\nDo not switch the computer off while it goes on.", "\nНе выключайте компьютер, пока оно идёт.");
+        let n = self.number();
+        self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
     }
 
     pub fn press(&mut self, id: &str, what: Do) {
         match what {
-            Do::Install => self.go(vec![(id.into(), Op::Install)]),
-            Do::Update => self.go(vec![(id.into(), Op::Update)]),
+            Do::Install => self.go(self.want(id, Op::Install).into_iter().collect()),
+            Do::Update => self.go(self.want(id, Op::Update).into_iter().collect()),
             Do::Open => {
-                flatpak::start(id);
+                let Some(o) = self.offer(id) else { return };
+                match self.here(id, o.source).and_then(|i| i.launcher.clone()) {
+                    _ if work::dry() => {}
+                    Some(f) => desktop::start(&f),
+                    None => flatpak::start(&o.id),
+                }
                 self.say(format!("{} {}…", t("Starting", "Запускаю"), self.name(id)));
             }
-            Do::Remove => {
-                self.ask = Some(Ask {
-                    title: format!("{} {}?", t("Remove", "Удалить"), self.name(id)),
-                    text: t("Its settings and files stay.", "Настройки и файлы программы останутся.").into(),
-                    yes: t("Remove", "Удалить"),
-                    on_yes: false,
-                    then: vec![(id.into(), Op::Remove)],
-                })
+            Do::Remove => self.ask_removal(self.want(id, Op::Remove).into_iter().collect()),
+            Do::Other => {
+                if let (Some(p), Some(o)) = (self.pkg(id), self.offer(id)) {
+                    let at = p.offers.iter().position(|x| x.source == o.source).unwrap_or(0);
+                    self.picked.insert(id.into(), p.offers[(at + 1) % p.offers.len()].source);
+                    // What was marked was of the other store.
+                    self.basket.retain(|b| b.id != id);
+                    self.ask_sizes(id);
+                    let at = self.buttons(id).iter().position(|b| *b == Do::Other).unwrap_or(0);
+                    if let View::Page { btn, .. } = self.view_mut() {
+                        *btn = at;
+                    }
+                }
+                return;
             }
             Do::Basket => self.toggle_basket(id),
             Do::Stop => self.halt(id),
             Do::Site => {
                 if let Some(p) = self.pkg(id).filter(|p| p.home.starts_with("http"))
-                    && !flatpak::dry()
+                    && !work::dry()
                     && let Ok(mut c) = std::process::Command::new("xdg-open").arg(&p.home).spawn()
                 {
                     std::thread::spawn(move || c.wait());
@@ -598,11 +861,15 @@ impl App {
 
     /// The one at work is stopped; one that waits is only taken off.
     fn halt(&mut self, id: &str) {
-        match self.job(id).map(|j| (j.n, j.state.clone())) {
-            Some((_, State::Going(_))) => flatpak::stop(),
-            Some((n, _)) => {
-                SKIP.lock().unwrap().insert(n);
-                self.set(n, State::Failed(t("Taken off", "Снято с очереди").into()));
+        match self.job(id).cloned() {
+            // Cut short here a system may be left in halves.
+            Some(Job { source: Source::Pacman, state: State::Going(Step { stage: Stage::Apply, .. }), .. }) => {
+                self.say(t("It is being put into the system: too late to stop", "Уже ставится в систему: прерывать нельзя"))
+            }
+            Some(Job { state: State::Going(_), .. }) => work::stop(),
+            Some(j) => {
+                SKIP.lock().unwrap().insert(j.n);
+                self.set(j.n, State::Failed(t("Taken off", "Снято с очереди").into()));
             }
             None => {}
         }
@@ -618,11 +885,11 @@ impl App {
     }
 
     fn ask_sizes(&mut self, id: &str) {
-        let Some(p) = self.pkg(id) else { return };
-        if self.installed.contains_key(id) || flatpak::dry() || !self.sizes_asked.insert(id.into()) {
+        let Some(o) = self.offer(id).filter(|o| o.source == Source::Flatpak && o.sizes.is_none()) else { return };
+        if self.here(id, o.source).is_some() || work::dry() || !self.sizes_asked.insert(o.id.clone()) {
             return;
         }
-        self.bg(move |say| say(Msg::Sizes(p.id.clone(), flatpak::sizes(&p.remote, &p.id))));
+        self.bg(move |say| say(Msg::Sizes(o.id.clone(), flatpak::sizes(&o.from, &o.id))));
     }
 
     pub fn to_tab(&mut self, n: usize) {
@@ -675,7 +942,7 @@ impl App {
     pub fn handle(&mut self, a: Action) {
         if let Some(q) = &mut self.ask {
             match a {
-                Action::Left | Action::Right | Action::Up | Action::Down => q.on_yes = !q.on_yes,
+                Action::Left | Action::Right | Action::Up | Action::Down => q.on_yes = !q.on_yes && !q.no,
                 Action::Accept => self.answer(None),
                 Action::Back => self.ask = None,
                 _ => {}
@@ -702,6 +969,7 @@ impl App {
             Action::NextTab => return self.to_tab((self.tab + 1) % 4),
             Action::Actions => return self.type_query(),
             Action::Menu => return self.to_tab(BASKET),
+            Action::View if matches!(self.view(), View::Search { .. } | View::Installed { .. }) => return self.toggle_all(),
             Action::Back => return self.back(),
             _ => {}
         }
@@ -709,9 +977,17 @@ impl App {
     }
 
     pub fn answer(&mut self, yes: Option<bool>) {
+        // It is not known yet what is agreed to.
+        if self.ask.as_ref().is_some_and(|q| q.wait && yes.unwrap_or(q.on_yes)) {
+            return;
+        }
         if let Some(q) = self.ask.take()
             && yes.unwrap_or(q.on_yes)
+            && !q.no
         {
+            if q.flathub {
+                return self.fetch();
+            }
             self.go(q.then);
         }
     }
@@ -748,8 +1024,7 @@ impl App {
         let cols = self.columns.max(1);
         // Screens that need to know something else first.
         let lens: Vec<usize> = self.shelves.iter().map(Vec::len).collect();
-        let (hits, own, lines) = (self.hits.len(), self.installed.len(), self.lines());
-        let updates = !self.updates.is_empty();
+        let (hits, own, lines) = (self.hits.len(), self.own.len(), self.lines());
         let below = self.below;
         let (buttons, shots) = match self.view() {
             View::Page { id, .. } | View::Shot { id, .. } => (self.buttons(id), self.pkg(id).map_or(0, |p| p.shots.len())),
@@ -795,13 +1070,7 @@ impl App {
             }
             View::Installed { sel, down } => {
                 match (*sel, a) {
-                    (None, Action::Accept) => {
-                        if updates {
-                            let all = self.updates.iter().map(|u| (u.clone(), Op::Update)).collect();
-                            return self.go(all);
-                        }
-                        return self.check_updates();
-                    }
+                    (None, Action::Accept) => return self.ask_updates(),
                     (None, Action::Down) if own > 0 => *sel = Some(0),
                     (None, _) => {}
                     (Some(s), _) => *sel = grid(a, s, own, cols),
@@ -914,19 +1183,96 @@ impl App {
 /// Orders taken off before their turn.
 static SKIP: std::sync::Mutex<std::collections::BTreeSet<u64>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// One at a time: flatpak would wait for itself anyway.
+/// One at a time: they would wait for each other anyway.
 fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
-    for o in todo {
-        if SKIP.lock().unwrap().remove(&o.n) {
+    for mut o in todo {
+        {
+            let mut skip = SKIP.lock().unwrap();
+            let left: Vec<bool> = o.jobs.iter().map(|n| !skip.remove(n)).collect();
+            let mut keep = left.iter();
+            o.jobs.retain(|_| *keep.next().unwrap_or(&true));
+            let mut keep = left.iter();
+            o.what.retain(|_| *keep.next().unwrap_or(&true));
+        }
+        if o.jobs.is_empty() {
             continue;
         }
         let say = |m| {
             let _ = tx.send(m);
             ctx.request_repaint();
         };
-        say(Msg::Began(o.n));
-        let r = flatpak::run(o.op, &o.remote, &o.id, o.system, &mut |s| say(Msg::Step(o.n, s)));
-        say(Msg::Ended(o.n, r));
+        say(Msg::Began(o.jobs.clone()));
+        let mut tell = |s| say(Msg::Step(o.jobs.clone(), s));
+        let r = match o.source {
+            Source::Pacman => {
+                let names: Vec<String> = o.what.iter().map(|w| w.0.clone()).collect();
+                pacman::run(o.op, &names, &mut tell)
+            }
+            Source::Flatpak => o.what.iter().try_for_each(|(id, from, system)| flatpak::run(o.op, from, id, *system, &mut tell)),
+        };
+        say(Msg::Ended(o.jobs.clone(), r));
+    }
+}
+
+fn lang() -> &'static str {
+    if i18n::ru() { "ru" } else { "en" }
+}
+
+fn read_catalogue(s: Stores) -> Catalog {
+    std::thread::scope(|x| {
+        let flat = x.spawn(|| if s.flatpak { catalog::load(&catalog::flatpak_dirs(), lang()) } else { Vec::new() });
+        let parts = x.spawn(|| if s.pacman { catalog::arch(lang()) } else { Vec::new() });
+        let infos = if s.pacman { pacman::all() } else { Vec::new() };
+        catalog::merge(flat.join().unwrap_or_default(), parts.join().unwrap_or_default(), infos)
+    })
+}
+
+fn read_installed(s: Source) -> InstalledBy {
+    match s {
+        Source::Flatpak => flatpak::installed()
+            .into_iter()
+            .map(|(id, i)| {
+                let icon = catalog::own_icon(&id);
+                (id, Installed { name: i.name, version: i.version, size: i.size, system: i.system, chosen: true, icon, ..Default::default() })
+            })
+            .collect(),
+        Source::Pacman => {
+            let mut files: HashMap<String, Vec<desktop::Launcher>> = HashMap::new();
+            for (who, f) in pacman::launchers() {
+                files.entry(who).or_default().extend(desktop::read(&f, lang()).filter(|l| !l.hidden));
+            }
+            pacman::installed()
+                .into_iter()
+                .map(|(name, Own { info, chosen })| {
+                    // Of a few the one called most like the package.
+                    let l = files.remove(&name).and_then(|v| v.into_iter().min_by_key(|l| (!l.file.to_string_lossy().contains(&name), l.file.as_os_str().len())));
+                    let i = Installed {
+                        name: l.as_ref().map(|l| l.name.clone()).unwrap_or_default(),
+                        about: l.as_ref().map(|l| l.about.clone()).filter(|a| !a.is_empty()).unwrap_or(info.about),
+                        version: info.version,
+                        size: info.size,
+                        system: true,
+                        chosen,
+                        icon: l.as_ref().and_then(|l| desktop::icon(&l.icon)).map(Art::File),
+                        launcher: l.map(|l| l.file),
+                    };
+                    (name, i)
+                })
+                .collect()
+        }
+    }
+}
+
+/// "120 МБ".
+pub fn human(bytes: u64) -> String {
+    let (kb, mb, gb) = if i18n::ru() { ("КБ", "МБ", "ГБ") } else { ("kB", "MB", "GB") };
+    let b = bytes as f64;
+    if b >= 1e9 {
+        format!("{:.1} {gb}", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.0} {mb}", b / 1e6)
+    } else {
+        format!("{:.0} {kb}", b / 1e3)
     }
 }
 

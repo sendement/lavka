@@ -25,13 +25,13 @@ impl Shelf {
 
     /// The chosen ones that are in the catalogue.
     pub fn chosen(&self, c: &Catalog) -> Vec<String> {
-        self.ids.iter().filter(|i| c.get(i).is_some()).map(|i| i.to_string()).collect()
+        self.ids.iter().filter_map(|i| c.get(i)).map(|p| p.id.clone()).collect()
     }
 
     /// All of the shelf: the chosen ones, then the rest by name.
     pub fn members(&self, c: &Catalog) -> Vec<String> {
         let mut out = self.chosen(c);
-        let mut rest: Vec<_> = c.all.iter().filter(|p| self.has(p) && !self.ids.contains(&p.id.as_str())).collect();
+        let mut rest: Vec<_> = c.all.iter().filter(|p| self.has(p) && !out.contains(&p.id)).collect();
         rest.sort_by_cached_key(|p| p.name.to_lowercase());
         out.extend(rest.iter().map(|p| p.id.clone()));
         out
@@ -98,5 +98,36 @@ pub fn words(p: &Pkg) -> impl Iterator<Item = &'static str> + '_ {
 
 /// Chosen by hand for some shelf.
 pub fn known(id: &str) -> bool {
-    SHELVES.iter().any(|s| s.ids.contains(&id))
+    let own = id.strip_prefix("pacman/").and_then(|n| ALIKE.iter().find(|a| a.1 == n)).map_or(id, |a| a.0);
+    SHELVES.iter().any(|s| s.ids.contains(&own))
 }
+
+/// The shelves' programs as pacman calls them, where it has them: they are
+/// surely the same, and the shelves are there without Flathub too.
+#[rustfmt::skip]
+pub const ALIKE: &[(&str, &str)] = &[
+    ("com.valvesoftware.Steam", "steam"), ("net.lutris.Lutris", "lutris"), ("org.prismlauncher.PrismLauncher", "prismlauncher"),
+    ("com.github.Matoking.protontricks", "protontricks"), ("com.moonlight_stream.Moonlight", "moonlight-qt"), ("dev.lizardbyte.app.Sunshine", "sunshine"),
+    ("com.heroicgameslauncher.hgl", "heroic-games-launcher"), ("com.usebottles.bottles", "bottles"), ("com.vysp3r.ProtonPlus", "protonplus"),
+    ("net.davidotek.pupgui2", "protonup-qt"), ("org.libretro.RetroArch", "retroarch"), ("org.DolphinEmu.dolphin-emu", "dolphin-emu"),
+    ("net.pcsx2.PCSX2", "pcsx2"), ("org.ppsspp.PPSSPP", "ppsspp"), ("net.rpcs3.RPCS3", "rpcs3"), ("info.cemu.Cemu", "cemu"),
+    ("org.mozilla.firefox", "firefox"), ("com.google.Chrome", "google-chrome"), ("org.chromium.Chromium", "chromium"), ("com.brave.Browser", "brave-bin"),
+    ("com.vivaldi.Vivaldi", "vivaldi"), ("app.zen_browser.zen", "zen-browser-bin"), ("io.gitlab.librewolf-community", "librewolf"), ("com.opera.Opera", "opera"),
+    ("org.torproject.torbrowser-launcher", "torbrowser-launcher"), ("org.kde.falkon", "falkon"), ("org.telegram.desktop", "telegram-desktop"),
+    ("com.discordapp.Discord", "discord"), ("dev.vencord.Vesktop", "vesktop"), ("org.signal.Signal", "signal-desktop"), ("im.riot.Riot", "element-desktop"),
+    ("org.mozilla.thunderbird", "thunderbird"), ("im.dino.Dino", "dino"), ("org.videolan.VLC", "vlc"), ("io.mpv.Mpv", "mpv"), ("com.spotify.Client", "spotify"),
+    ("tv.kodi.Kodi", "kodi"), ("com.obsproject.Studio", "obs-studio"), ("org.kde.kdenlive", "kdenlive"), ("org.shotcut.Shotcut", "shotcut"),
+    ("org.audacityteam.Audacity", "audacity"), ("fr.handbrake.ghb", "handbrake"), ("org.strawberrymusicplayer.strawberry", "strawberry"),
+    ("com.github.wwmm.easyeffects", "easyeffects"), ("org.ardour.Ardour", "ardour"), ("org.gimp.GIMP", "gimp"), ("org.kde.krita", "krita"),
+    ("org.inkscape.Inkscape", "inkscape"), ("org.blender.Blender", "blender"), ("com.github.PintaProject.Pinta", "pinta"), ("org.darktable.Darktable", "darktable"),
+    ("com.rawtherapee.RawTherapee", "rawtherapee"), ("org.kde.digikam", "digikam"), ("org.freecad.FreeCAD", "freecad"), ("org.flameshot.Flameshot", "flameshot"),
+    ("org.libreoffice.LibreOffice", "libreoffice-fresh"), ("md.obsidian.Obsidian", "obsidian"), ("org.kde.okular", "okular"), ("org.gnome.Evince", "evince"),
+    ("com.calibre_ebook.calibre", "calibre"), ("com.github.johnfactotum.Foliate", "foliate"), ("net.ankiweb.Anki", "anki"), ("dev.zed.Zed", "zed"),
+    ("org.godotengine.Godot", "godot"), ("io.dbeaver.DBeaverCommunity", "dbeaver"), ("io.qt.QtCreator", "qtcreator"), ("org.gnome.Builder", "gnome-builder"),
+    ("io.podman_desktop.PodmanDesktop", "podman-desktop"), ("org.qbittorrent.qBittorrent", "qbittorrent"), ("com.transmissionbt.Transmission", "transmission-gtk"),
+    ("com.bitwarden.desktop", "bitwarden"), ("org.keepassxc.KeePassXC", "keepassxc"), ("com.rustdesk.RustDesk", "rustdesk"), ("org.remmina.Remmina", "remmina"),
+    ("com.nextcloud.desktopclient.nextcloud", "nextcloud-client"), ("org.filezillaproject.Filezilla", "filezilla"), ("com.protonvpn.www", "proton-vpn-gtk-app"),
+    ("io.missioncenter.MissionCenter", "mission-center"), ("net.nokyan.Resources", "resources"), ("org.gnome.Boxes", "gnome-boxes"),
+    ("org.virt_manager.virt-manager", "virt-manager"), ("org.kde.filelight", "filelight"), ("org.gnome.baobab", "baobab"), ("org.bleachbit.BleachBit", "bleachbit"),
+    ("org.gnome.DejaDup", "deja-dup"), ("org.freedesktop.Piper", "piper"), ("org.kde.ark", "ark"), ("org.localsend.localsend_app", "localsend"),
+];
