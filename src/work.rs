@@ -22,6 +22,8 @@ pub enum Stage {
     #[default]
     Ready,
     Download,
+    /// From a script, with the user's own rights.
+    Build,
     /// The system is being changed: not to be cut short.
     Apply,
 }
@@ -35,6 +37,8 @@ pub struct Step {
     pub speed: String,
     /// Which one of how many (others come along).
     pub part: Option<(u32, u32)>,
+    /// What it is at, in words, when there is nothing to count.
+    pub note: String,
 }
 
 /// For tests and trying the look: nothing is really done.
@@ -46,7 +50,7 @@ pub fn dry() -> bool {
 pub fn pretend(tell: &mut dyn FnMut(Step)) {
     for i in 0..=20u8 {
         let stage = if i < 15 { Stage::Download } else { Stage::Apply };
-        tell(Step { stage, percent: Some(i * 5), speed: "3.8 MB/s".into(), part: Some((1, 1)) });
+        tell(Step { stage, percent: Some(i * 5), speed: "3.8 MB/s".into(), part: Some((1, 1)), ..Default::default() });
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
 }

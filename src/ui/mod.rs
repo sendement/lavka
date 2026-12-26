@@ -3,6 +3,7 @@
 pub mod draw;
 mod glyphs;
 mod page;
+mod review;
 
 use egui::{Align2, Color32, FontId, Id, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
@@ -60,6 +61,9 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pump();
         self.keys(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.may_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         let all = ctx.content_rect();
         let want = zoom(all.size() * ctx.zoom_factor());
         if (want - ctx.zoom_factor()).abs() > 0.01 {
@@ -206,6 +210,7 @@ impl App {
         let id = self.chosen();
         let basket = |id: &str| if self.wanted(id).is_some() { t("Out of the basket", "Из корзины") } else { t("To the basket", "В корзину") };
         match self.view() {
+            View::Review { .. } => v.extend([(Btn::Dpad, t("Read", "Читать")), (Btn::LT, t("By pages", "Страницами")), (Btn::A, t("Press", "Нажать"))]),
             View::Shot { .. } => v.push((Btn::Dpad, t("Others", "Другие"))),
             View::Page { .. } => {
                 v.push((Btn::A, t("Press", "Нажать")));
@@ -334,6 +339,7 @@ impl App {
                 let id = id.clone();
                 self.page(ui, area, &id, row, btn, shot, down, side);
             }
+            View::Review { yes, down } => self.review(ui, area, yes, down),
             View::Shot { id, n } => {
                 let id = id.clone();
                 self.shot(ui, area, &id, n);
@@ -538,7 +544,7 @@ impl App {
                 text(&p, pos2(x, r.top() + 18.0 + h), &s, 14.5, DIM, w, 2);
                 let part = if let State::Going(s) = &j.state { s.percent } else { Some(0) };
                 let bar = Rect::from_min_size(pos2(x, r.bottom() - 22.0), vec2(w, 7.0));
-                progress(&p, bar, part.filter(|_| j.op != Op::Remove || j.source == Source::Pacman).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
+                progress(&p, bar, part.filter(|_| j.op != Op::Remove || j.source != Source::Flatpak).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
             }
             None => {
                 text(&p, pos2(x, r.top() + 18.0 + h), &k.summary, 14.5, DIM, w, 2);
@@ -575,10 +581,14 @@ impl App {
     pub(super) fn job_words(&self, j: &Job) -> String {
         match &j.state {
             State::Waiting => t("Waits for its turn", "Ждёт очереди").into(),
+            State::Going(s) if !s.note.is_empty() => {
+                let of = s.part.map_or(String::new(), |(a, b)| format!(" · {a}/{b}"));
+                format!("{}{of}", s.note)
+            }
             State::Going(s) => {
                 let what = match j.op {
-                    _ if j.source == Source::Pacman && s.stage == Stage::Ready => t("Getting ready", "Подготовка"),
-                    _ if j.source == Source::Pacman && s.stage == Stage::Download => t("Downloading", "Скачиваю"),
+                    _ if j.source != Source::Flatpak && s.stage == Stage::Ready => t("Getting ready", "Подготовка"),
+                    _ if j.source != Source::Flatpak && s.stage == Stage::Download => t("Downloading", "Скачиваю"),
                     Op::System => t("Updating", "Обновляю"),
                     Op::Install => t("Installing", "Устанавливаю"),
                     Op::Update => t("Updating", "Обновляю"),
@@ -588,7 +598,7 @@ impl App {
                 if let Some((a, b)) = s.part.filter(|p| p.1 > 1) {
                     out += &format!(" {a}/{b}");
                 }
-                if let Some(n) = s.percent.filter(|_| j.op != Op::Remove || j.source == Source::Pacman) {
+                if let Some(n) = s.percent.filter(|_| j.op != Op::Remove || j.source != Source::Flatpak) {
                     out += &format!(" · {n}%");
                 }
                 if !s.speed.is_empty() {
@@ -836,7 +846,7 @@ impl App {
                     let Some(j) = self.jobs.iter().find(|j| j.n == *n).cloned() else { continue };
                     let (c, part) = match &j.state {
                         State::Waiting => (DIM, None),
-                        State::Going(s) => (TEXT, Some(s.percent.filter(|_| j.op != Op::Remove || j.source == Source::Pacman).map(|n| n as f32 / 100.0))),
+                        State::Going(s) => (TEXT, Some(s.percent.filter(|_| j.op != Op::Remove || j.source != Source::Flatpak).map(|n| n as f32 / 100.0))),
                         State::Done => (GOOD, None),
                         State::Failed(_) => (BAD, None),
                     };

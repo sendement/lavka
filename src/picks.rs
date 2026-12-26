@@ -129,5 +129,15 @@ pub const ALIKE: &[(&str, &str)] = &[
     ("com.nextcloud.desktopclient.nextcloud", "nextcloud-client"), ("org.filezillaproject.Filezilla", "filezilla"), ("com.protonvpn.www", "proton-vpn-gtk-app"),
     ("io.missioncenter.MissionCenter", "mission-center"), ("net.nokyan.Resources", "resources"), ("org.gnome.Boxes", "gnome-boxes"),
     ("org.virt_manager.virt-manager", "virt-manager"), ("org.kde.filelight", "filelight"), ("org.gnome.baobab", "baobab"), ("org.bleachbit.BleachBit", "bleachbit"),
+    // Mostly the AUR's.
+    ("com.visualstudio.code", "visual-studio-code-bin"), ("com.vscodium.codium", "vscodium-bin"), ("com.sublimehq.SublimeText", "sublime-text-4"),
+    ("com.google.AndroidStudio", "android-studio"), ("com.getpostman.Postman", "postman-bin"), ("com.usebruno.Bruno", "bruno-bin"),
+    ("com.rtosta.zapzap", "zapzap"), ("com.viber.Viber", "viber"), ("com.slack.Slack", "slack-desktop"), ("us.zoom.Zoom", "zoom"), ("org.ferdium.Ferdium", "ferdium-bin"),
+    ("com.stremio.Stremio", "stremio"), ("org.jellyfin.JellyfinDesktop", "jellyfin-desktop"), ("io.freetubeapp.FreeTube", "freetube-bin"),
+    ("org.nickvision.tubeconverter", "parabolic"), ("org.upscayl.Upscayl", "upscayl-bin"), ("org.onlyoffice.desktopeditors", "onlyoffice-bin"),
+    ("com.wps.Office", "wps-office"), ("com.logseq.Logseq", "logseq-desktop-bin"), ("net.cozic.joplin_desktop", "joplin-desktop"),
+    ("com.anydesk.Anydesk", "anydesk-bin"), ("com.dropbox.Client", "dropbox"), ("org.cryptomator.Cryptomator", "cryptomator"),
+    ("it.mijorus.gearlever", "gearlever"), ("io.github.sharkwouter.Minigalaxy", "minigalaxy"), ("org.duckstation.DuckStation", "duckstation-qt-bin"),
+    ("com.steamgriddb.steam-rom-manager", "steam-rom-manager-bin"), ("io.github.unknownskl.greenlight", "greenlight-bin"),
     ("org.gnome.DejaDup", "deja-dup"), ("org.freedesktop.Piper", "piper"), ("org.kde.ark", "ark"), ("org.localsend.localsend_app", "localsend"),
 ];

@@ -166,7 +166,7 @@ fn progress(s: &str) -> Option<Step> {
         let (a, b) = w.trim_end_matches('…').split_once('/')?;
         Some((a.parse().ok()?, b.parse().ok()?))
     });
-    Some(Step { stage: Stage::Download, percent: Some(percent.parse::<u8>().ok()?.min(100)), speed: speed.filter(|s| !s.starts_with("0 ")).unwrap_or_default(), part })
+    Some(Step { stage: Stage::Download, percent: Some(percent.parse::<u8>().ok()?.min(100)), speed: speed.filter(|s| !s.starts_with("0 ")).unwrap_or_default(), part, ..Default::default() })
 }
 
 /// What went wrong, for a person.
@@ -198,9 +198,9 @@ mod tests {
     #[test]
     fn progress_as_flatpak_writes_it() {
         let one = "\rInstalling… \x1b[2m███\x1b[22m    17%  1.3\u{a0}MB/s\x1b]9;4;1;17\x1b\\";
-        assert_eq!(progress(one), Some(Step { stage: Stage::Download, percent: Some(17), speed: "1.3 MB/s".into(), part: None }));
+        assert_eq!(progress(one), Some(Step { stage: Stage::Download, percent: Some(17), speed: "1.3 MB/s".into(), part: None, ..Default::default() }));
         let two = format!("{one}\x1b[6n\rInstalling 2/3… \x1b[2m█\x1b[22m  40%  00:05\x1b]9;4;1;40\x1b\\");
-        assert_eq!(progress(&two), Some(Step { stage: Stage::Download, percent: Some(40), speed: String::new(), part: Some((2, 3)) }));
+        assert_eq!(progress(&two), Some(Step { stage: Stage::Download, percent: Some(40), speed: String::new(), part: Some((2, 3)), ..Default::default() }));
         assert_eq!(progress("Looking for matches…\r\n\x1b]9;4;0\x1b\\"), None);
     }
 

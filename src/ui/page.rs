@@ -65,7 +65,7 @@ impl App {
             let bar = Rect::from_min_size(pos2(bx + 10.0, y + 30.0), vec2((area.right() - PAD - bx - 10.0).clamp(80.0, 460.0), 8.0));
             line(&p, pos2(bar.left(), y + 14.0), &self.job_words(&j), 16.0, TEXT, bar.width());
             let part = if let State::Going(s) = &j.state { s.percent } else { Some(0) };
-            progress(&p, bar, part.filter(|_| j.op != Op::Remove || j.source == Source::Pacman).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
+            progress(&p, bar, part.filter(|_| j.op != Op::Remove || j.source != Source::Flatpak).map(|n| n as f32 / 100.0), ui.input(|i| i.time));
         } else if let Some(State::Failed(e)) = self.jobs.iter().rev().find(|j| j.id == id).map(|j| &j.state) {
             text(&p, pos2(bx + 10.0, y + 13.0), e, 16.0, BAD, area.right() - PAD - bx - 10.0, 2);
         }
@@ -81,6 +81,18 @@ impl App {
         }
         if let Some(n) = self.news.iter().find(|n| o.source == Source::Pacman && n.name == o.id) {
             facts.push((t("Newer, comes with the system", "Новее, придёт с системой"), n.to.clone()));
+        }
+        if let Some(n) = self.aur_news.iter().find(|n| o.source == Source::Aur && n.name == o.id) {
+            facts.push((t("Newer", "Новее"), n.to.clone()));
+        }
+        if let Some(e) = self.aur.as_ref().filter(|_| o.source == Source::Aur).and_then(|l| l.get(&o.id)) {
+            facts.push((t("Votes", "Голосов"), e.num_votes.to_string()));
+            if e.maintainer.is_none() {
+                facts.push((t("Nobody looks after it", "Никто не следит"), "!".into()));
+            }
+            if e.out_of_date.is_some() {
+                facts.push((t("Marked as old", "Помечена"), t("out of date", "устаревшей").into()));
+            }
         }
         match (&here, o.sizes.as_ref().or_else(|| self.sizes.get(&o.id)?.as_ref())) {
             (Some(i), _) if !i.size.is_empty() => facts.push((t("Takes", "Занимает"), units(&i.size))),
@@ -112,6 +124,13 @@ impl App {
             fx = r.right() + 10.0;
         }
         y += 52.0 + 20.0;
+        if o.source == Source::Aur {
+            let s = t(
+                "From the AUR: a script that anybody may have written. It is shown to you before it is built.",
+                "Из AUR: скрипт сборки мог написать кто угодно. Перед сборкой я покажу его вам.",
+            );
+            y += text(&p, pos2(x, y - 6.0), s, 16.0, ACCENT, w, 3).y + 10.0;
+        }
         // How it looks.
         let n = k.shots.len();
         *shot = (*shot).min(n.saturating_sub(1));

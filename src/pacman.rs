@@ -240,11 +240,14 @@ pub fn run(op: Op, names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), S
         // Of one alone Arch may break.
         Op::Update => return Err(t("It is updated with the system", "Обновляется вместе с системой").into()),
     };
+    root(what, if op == Op::System { &[] } else { names }, tell)
+}
+
+/// Pacman as root, after the desktop's own window has asked for the password.
+/// `what`: ends with "--" where names or files follow.
+pub fn root(what: &[&str], names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), String> {
     let mut c = Command::new("pkexec");
-    c.args(["--disable-internal-agent", "/usr/bin/pacman"]).args(what).env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C");
-    if op != Op::System {
-        c.args(names);
-    }
+    c.args(["--disable-internal-agent", "/usr/bin/pacman"]).args(what).args(names).env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C");
     // Beside the bar of all there are bars of each: those are not told.
     let mut all = false;
     let mut calm = |s: Step| {
@@ -289,7 +292,7 @@ fn progress(s: &str) -> Option<Step> {
             let whole = (a.saturating_sub(1) * 100 + n) / b.max(1);
             let real = ["installing", "upgrading", "removing", "reinstalling", "downgrading"].iter().any(|w| r.contains(w));
             total = false;
-            best = Some(Step { stage: if real { Stage::Apply } else { Stage::Ready }, percent: real.then_some(whole.min(100) as u8), speed: String::new(), part: (real && b > 1).then_some((a, b)) });
+            best = Some(Step { stage: if real { Stage::Apply } else { Stage::Ready }, percent: real.then_some(whole.min(100) as u8), speed: String::new(), part: (real && b > 1).then_some((a, b)), ..Default::default() });
         } else {
             let all = l.starts_with("Total");
             // One package has its own line only.
@@ -300,7 +303,7 @@ fn progress(s: &str) -> Option<Step> {
             let w: Vec<&str> = l.split_whitespace().collect();
             let speed = w.iter().position(|w| w.ends_with("B/s")).and_then(|i| Some(format!("{} {}", w.get(i.checked_sub(1)?)?, w[i].replace('i', "")))).unwrap_or_default();
             let part = l.split_once('(').filter(|_| all).and_then(|x| part(x.1)).map(|(a, b)| ((a + 1).min(b), b));
-            best = Some(Step { stage: Stage::Download, percent: Some(n as u8), speed, part });
+            best = Some(Step { stage: Stage::Download, percent: Some(n as u8), speed, part, ..Default::default() });
         }
     }
     best
@@ -369,9 +372,9 @@ mod tests {
     #[test]
     fn bars() {
         let two = " kodi-21-1-x86_64      34.5 MiB  10.0 MiB/s 00:03 [###---]  30%\x1b[1B\r Total ( 3/12)      88.2 MiB  12.3 MiB/s 00:07 [#######-----]  45%\x1b[1A\r";
-        assert_eq!(progress(two), Some(Step { stage: Stage::Download, percent: Some(45), speed: "12.3 MB/s".into(), part: Some((4, 12)) }));
+        assert_eq!(progress(two), Some(Step { stage: Stage::Download, percent: Some(45), speed: "12.3 MB/s".into(), part: Some((4, 12)), ..Default::default() }));
         assert_eq!(progress(" kodi-21-1-x86_64      34.5 MiB  10.0 MiB/s 00:03 [###---]  30%").unwrap().percent, Some(30));
-        assert_eq!(progress("(2/4) installing kodi      [###---]  50%"), Some(Step { stage: Stage::Apply, percent: Some(37), speed: String::new(), part: Some((2, 4)) }));
+        assert_eq!(progress("(2/4) installing kodi      [###---]  50%"), Some(Step { stage: Stage::Apply, percent: Some(37), speed: String::new(), part: Some((2, 4)), ..Default::default() }));
         assert_eq!(progress("(2/4) checking keys in keyring      [###---]  50%").unwrap().percent, None);
         assert_eq!(progress("Packages (3) a b c\n"), None);
     }

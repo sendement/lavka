@@ -1,6 +1,7 @@
 //! Lavka: a store of programs for a gamepad, a keyboard and a mouse alike.
 
 mod app;
+mod aur;
 mod catalog;
 mod desktop;
 mod flatpak;

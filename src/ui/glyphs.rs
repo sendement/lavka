@@ -11,7 +11,6 @@ pub enum Btn {
     X,
     Y,
     LB,
-    #[allow(dead_code)]
     LT,
     View,
     Menu,

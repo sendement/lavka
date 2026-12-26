@@ -159,6 +159,15 @@ fn cache() -> Option<PathBuf> {
     Some(cache_root()?.join("pictures"))
 }
 
+/// A file from the network, of so many bytes at most.
+pub fn get(url: &str, most: u64) -> Option<Vec<u8>> {
+    // Err: it is there already.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120))).user_agent("lavka").build().into();
+    agent.get(url).call().ok()?.into_body().into_with_config().limit(most).read_to_vec().ok()
+}
+
 fn fetch(url: &str) -> Option<Vec<u8>> {
     use sha1::Digest;
     let name: String = sha1::Sha1::digest(url).iter().map(|b| format!("{b:02x}")).collect();
@@ -166,11 +175,7 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
     if let Ok(b) = std::fs::read(&file) {
         return Some(b);
     }
-    // Err: it is there already.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(30))).user_agent("lavka").build().into();
-    let bytes = agent.get(url).call().ok()?.into_body().into_with_config().limit(MOST).read_to_vec().ok()?;
+    let bytes = get(url, MOST)?;
     std::fs::create_dir_all(file.parent()?).ok()?;
     // Whole or not at all.
     let part = file.with_extension(format!("part{:?}", std::thread::current().id()).replace(['(', ')'], ""));

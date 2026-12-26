@@ -14,7 +14,7 @@ use crate::input::{Action, Input, PadKind};
 use crate::osk::Osk;
 use crate::pacman::{self, New, Own, Plan};
 use crate::work::{self, Op, Stage, Step};
-use crate::{desktop, flatpak, picks, search};
+use crate::{aur, desktop, flatpak, picks, search};
 
 /// An installed one, of whatever store.
 #[derive(Clone, Debug, Default)]
@@ -55,6 +55,9 @@ pub enum Msg {
     Installed(Source, InstalledBy),
     Updates(Option<Vec<String>>),
     News(Option<Vec<New>>),
+    Aur(aur::List),
+    AurNews(Vec<New>),
+    Review(u64, Result<aur::Review, String>),
     Sizes(String, Option<(String, String)>),
     /// The catalogue is being fetched, or how that ended.
     Fetch(Option<Result<(), String>>),
@@ -98,6 +101,7 @@ struct Order {
     op: Op,
     /// As the store calls them, from where, for everyone.
     what: Vec<(String, String, bool)>,
+    review: Option<Arc<aur::Review>>,
 }
 
 /// A scrolled place: where it is and where it goes.
@@ -124,6 +128,8 @@ pub enum View {
     /// row 0: buttons, 1: screenshots, 2: the text.
     Page { id: String, row: usize, btn: usize, shot: usize, down: Scroll, side: Scroll },
     Shot { id: String, n: usize },
+    /// Scripts of the AUR to be read before they are built.
+    Review { yes: bool, down: Scroll },
 }
 
 impl View {
@@ -179,6 +185,14 @@ pub enum Line {
     Clear,
 }
 
+/// What is read before building.
+pub struct Reading {
+    n: u64,
+    pub wants: Vec<Want>,
+    /// None: still being fetched.
+    pub got: Option<Result<Arc<aur::Review>, String>>,
+}
+
 pub struct App {
     pub ctx: egui::Context,
     pub tx: Sender<Msg>,
@@ -201,6 +215,10 @@ pub struct App {
     pub updates: Vec<String>,
     /// The system's packages with something newer.
     pub news: Vec<New>,
+    pub aur: Option<Arc<aur::List>>,
+    /// Those from the AUR with something newer.
+    pub aur_news: Vec<New>,
+    pub reading: Option<Reading>,
     /// Packages too, not only programs.
     pub all: bool,
     /// The store chosen on a program's page.
@@ -260,6 +278,9 @@ impl App {
             extra: HashMap::new(),
             updates: Vec::new(),
             news: Vec::new(),
+            aur: None,
+            aur_news: Vec::new(),
+            reading: None,
             all: false,
             picked: HashMap::new(),
             own: Vec::new(),
@@ -339,6 +360,28 @@ impl App {
         });
     }
 
+    /// The AUR's list: the kept one at once, then a fresh one.
+    fn read_aur(&self) {
+        self.bg(|say| {
+            for fresh in [false, true] {
+                if let Some(l) = aur::list(fresh) {
+                    say(Msg::Aur(l));
+                }
+            }
+        });
+    }
+
+    /// Which of the installed that no repository has are newer in the AUR.
+    fn check_aur(&self) {
+        let (Some(l), Some(c), Some(own)) = (self.aur.clone(), &self.cat, self.installed.get(&Source::Pacman)) else { return };
+        let mine: Vec<(String, String)> = own
+            .iter()
+            .filter(|(n, _)| c.get(&format!("pacman/{n}")).is_none_or(|p| p.offer(Source::Pacman).is_none()))
+            .map(|(n, i)| (n.clone(), i.version.clone()))
+            .collect();
+        self.bg(move |say| say(Msg::AurNews(aur::updates(&mine, &l))));
+    }
+
     /// Once a run, behind the scenes: a catalogue older than a day.
     fn freshen(&mut self) {
         if self.freshened || self.cat.is_none() || !self.stores.is_some_and(|s| s.flatpak) {
@@ -374,7 +417,8 @@ impl App {
     // ------------------------------------------------------ what is known
 
     pub fn pkg(&self, id: &str) -> Option<Arc<Pkg>> {
-        self.cat.as_ref().and_then(|c| c.get(id)).or_else(|| self.extra.get(id)).cloned()
+        let known = self.cat.as_ref().and_then(|c| c.get(id)).or_else(|| self.extra.get(id)).cloned();
+        known.or_else(|| Some(Arc::new(self.aur.as_ref()?.pkg(id.strip_prefix("pacman/")?)?)))
     }
 
     pub fn name(&self, id: &str) -> String {
@@ -393,12 +437,18 @@ impl App {
         self.jobs.iter().rev().find(|j| j.id == id && j.active())
     }
 
+    /// The installed one an offer is of; the AUR's become pacman's.
+    fn own_of(&self, o: &Offer) -> Option<&Installed> {
+        let s = if o.source == Source::Aur { Source::Pacman } else { o.source };
+        self.installed.get(&s)?.get(&o.id)
+    }
+
     pub fn here(&self, id: &str, s: Source) -> Option<&Installed> {
-        self.installed.get(&s)?.get(&self.pkg(id)?.offer(s)?.id)
+        self.own_of(self.pkg(id)?.offer(s)?)
     }
 
     pub fn is_here(&self, id: &str) -> bool {
-        self.pkg(id).is_some_and(|p| p.offers.iter().any(|o| self.installed.get(&o.source).is_some_and(|i| i.contains_key(&o.id))))
+        self.pkg(id).is_some_and(|p| p.offers.iter().any(|o| self.own_of(o).is_some()))
     }
 
     /// The store its page is about: as chosen, else where it is installed
@@ -406,7 +456,7 @@ impl App {
     pub fn offer(&self, id: &str) -> Option<Offer> {
         let p = self.pkg(id)?;
         let picked = self.picked.get(id).and_then(|s| p.offer(*s));
-        let own = || p.offers.iter().find(|o| self.installed.get(&o.source).is_some_and(|i| i.contains_key(&o.id)));
+        let own = || p.offers.iter().find(|o| self.own_of(o).is_some());
         picked.or_else(own).or(p.offers.first()).cloned()
     }
 
@@ -415,13 +465,14 @@ impl App {
             p.offers.iter().any(|o| match o.source {
                 Source::Flatpak => self.updates.contains(&o.id),
                 Source::Pacman => self.news.iter().any(|n| n.name == o.id),
+                Source::Aur => self.aur_news.iter().any(|n| n.name == o.id),
             })
         })
     }
 
     /// How many the button "update all" is about.
     pub fn newer(&self) -> usize {
-        self.updates.len() + self.news.len()
+        self.updates.len() + self.news.len() + self.aur_news.len()
     }
 
     /// The installed ones: with updates first, then by name.
@@ -462,7 +513,7 @@ impl App {
                 v.push(Do::Open);
             }
             // Pacman's go with the whole system only.
-            if self.updates.contains(&o.id) && o.source == Source::Flatpak {
+            if o.source != Source::Pacman && self.has_update(id) {
                 v.push(Do::Update);
             }
             v.push(Do::Remove);
@@ -537,10 +588,12 @@ impl App {
                 }
                 if s.pacman {
                     self.read_installed(Source::Pacman);
+                    self.read_aur();
                 }
                 self.check_updates();
             }
             Msg::Catalog(c) => {
+                let c = self.aur.as_ref().map(|l| c.with_aur(l)).unwrap_or(c);
                 self.shelves = picks::SHELVES
                     .iter()
                     .map(|s| {
@@ -554,14 +607,9 @@ impl App {
                     .collect();
                 self.cat = Some(Arc::new(c));
                 self.freshen();
-                // One more look; the place in it stays.
-                let at = self.tabs[SEARCH][0].clone();
-                self.find();
-                if let View::Search { sel, down } = at {
-                    let sel = sel.filter(|s| *s < self.hits.len());
-                    self.tabs[SEARCH][0] = View::Search { sel, down };
-                }
+                self.find_again();
                 self.extras();
+                self.check_aur();
                 // Shelves may have become shorter.
                 if let View::Home { cols, .. } = &mut self.tabs[HOME][0] {
                     for (c, s) in cols.iter_mut().zip(&self.shelves) {
@@ -572,6 +620,9 @@ impl App {
             Msg::Installed(s, m) => {
                 self.installed.insert(s, m);
                 self.extras();
+                if s == Source::Pacman {
+                    self.check_aur();
+                }
             }
             Msg::Updates(u) => {
                 self.checking = self.checking.saturating_sub(1);
@@ -588,6 +639,24 @@ impl App {
                 }
             }
             Msg::Plan(n, r) => self.planned(n, r),
+            Msg::Aur(l) => {
+                self.aur = Some(Arc::new(l));
+                if let Some(c) = &self.cat {
+                    self.cat = Some(Arc::new(c.with_aur(self.aur.as_ref().unwrap())));
+                }
+                self.find_again();
+                self.extras();
+                self.check_aur();
+            }
+            Msg::AurNews(n) => {
+                self.aur_news = n;
+                self.list_own();
+            }
+            Msg::Review(n, r) => {
+                if let Some(x) = self.reading.as_mut().filter(|x| x.n == n) {
+                    x.got = Some(r.map(Arc::new));
+                }
+            }
             Msg::Sizes(id, s) => {
                 self.sizes.insert(id, s);
             }
@@ -614,6 +683,9 @@ impl App {
         match r {
             Ok(()) => {
                 self.updates.retain(|u| !jobs.iter().any(|j| j.source == Source::Flatpak && j.id == *u));
+                let built: Vec<String> = jobs.iter().filter(|j| j.source == Source::Aur).map(|j| j.id.clone()).collect();
+                let done: HashSet<String> = built.iter().filter_map(|i| Some(self.pkg(i)?.offer(Source::Aur)?.id.clone())).collect();
+                self.aur_news.retain(|n| !done.contains(&n.name));
                 if first.op == Op::System && !work::dry() {
                     self.news.clear();
                 }
@@ -628,7 +700,7 @@ impl App {
             Err(e) => self.say(format!("{names}: {e}")),
         }
         if !work::dry() {
-            self.read_installed(first.source);
+            self.read_installed(if first.source == Source::Aur { Source::Pacman } else { first.source });
             // The versions on offer are others now.
             if first.op == Op::System
                 && let Some(s) = self.stores
@@ -653,16 +725,17 @@ impl App {
                 if self.cat.as_ref().is_some_and(|c| c.get(&id).is_some()) {
                     continue;
                 }
-                let from = if *s == Source::Pacman { t("AUR or by hand", "AUR или вручную") } else { "" };
+                let aur = self.aur.as_ref().filter(|_| *s == Source::Pacman).and_then(|l| l.offer(name));
+                let from = if *s == Source::Pacman { t("by hand or by hand", "вручную") } else { "" };
                 let p = Pkg {
-                    offers: vec![Offer { source: *s, id: name.clone(), from: from.into(), version: i.version.clone(), sizes: None }],
+                    offers: vec![aur.unwrap_or(Offer { source: *s, id: name.clone(), from: from.into(), version: i.version.clone(), sizes: None })],
                     program: i.launcher.is_some() || *s == Source::Flatpak,
                     name: if i.name.is_empty() { name.clone() } else { i.name.clone() },
                     summary: if i.about.is_empty() { t("Not from the store", "Не из магазина").into() } else { i.about.clone() },
                     about: vec![],
                     developer: String::new(),
                     license: String::new(),
-                    home: String::new(),
+                    home: self.aur.as_ref().and_then(|l| l.get(name)?.url.as_deref().map(str::to_owned)).filter(|u| u.starts_with("http")).unwrap_or_default(),
                     icon: i.icon.clone(),
                     shots: vec![],
                     cats: vec![],
@@ -675,8 +748,28 @@ impl App {
         self.list_own();
     }
 
+    /// One more look for the same; the place in it stays.
+    fn find_again(&mut self) {
+        let at = self.tabs[SEARCH][0].clone();
+        self.find();
+        if let View::Search { sel, down } = at {
+            let sel = sel.filter(|s| *s < self.hits.len());
+            self.tabs[SEARCH][0] = View::Search { sel, down };
+        }
+    }
+
     pub fn find(&mut self) {
         self.hits = self.cat.as_ref().map(|c| search::find(c, &self.query, self.all)).unwrap_or_default();
+        // The AUR's after them, unless one is called just so.
+        if let (Some(l), Some(c)) = (&self.aur, &self.cat) {
+            let more = l.find(&self.query, self.all, |n| c.get(&format!("pacman/{n}")).is_some());
+            let exact = more.first().is_some_and(|n| *n == self.query.trim().to_lowercase());
+            let mut more: Vec<String> = more.into_iter().map(|n| format!("pacman/{n}")).collect();
+            if exact && !self.hits.first().is_some_and(|h| self.name(h).to_lowercase() == self.query.trim().to_lowercase()) {
+                self.hits.insert(0, more.remove(0));
+            }
+            self.hits.extend(more);
+        }
         if let Some(View::Search { sel, down }) = self.tabs[SEARCH].first_mut() {
             *sel = None;
             *down = Scroll::default();
@@ -684,6 +777,26 @@ impl App {
     }
 
     // -------------------------------------------------------- doing things
+
+    /// Not while the system is being changed: with the window its terminal
+    /// goes, and pacman would be cut off half-way. The rest is stopped.
+    pub fn may_close(&mut self) -> bool {
+        let going = |j: &Job| match &j.state {
+            State::Going(s) => Some((j.source, s.stage)),
+            _ => None,
+        };
+        match self.jobs.iter().find_map(going) {
+            Some((Source::Pacman | Source::Aur, Stage::Apply)) => {
+                self.say(t("The system is being changed: wait a little and close me then", "Система сейчас меняется: подождите немного и закройте меня потом"));
+                false
+            }
+            Some(_) => {
+                work::stop();
+                true
+            }
+            None => true,
+        }
+    }
 
     fn number(&mut self) -> u64 {
         self.next += 1;
@@ -694,7 +807,10 @@ impl App {
     /// together.
     pub fn go(&mut self, all: Vec<Want>) {
         let mut packs: Vec<Order> = Vec::new();
-        for w in all {
+        // Scripts are read first.
+        let (read, all): (Vec<Want>, Vec<Want>) = all.into_iter().partition(|w| w.source == Source::Aur && matches!(w.op, Op::Install | Op::Update));
+        self.read(read);
+        for mut w in all {
             self.basket.retain(|b| b.id != w.id);
             if self.job(&w.id).is_some() {
                 continue;
@@ -703,12 +819,15 @@ impl App {
                 None
             } else {
                 let Some(o) = self.pkg(&w.id).and_then(|p| p.offer(w.source).cloned()) else { continue };
-                let there = self.here(&w.id, w.source);
+                let there = self.own_of(&o);
                 // Already so: nothing to do.
                 if (w.op == Op::Install) == there.is_some() {
                     continue;
                 }
                 let system = there.is_some_and(|i| i.system);
+                if w.source == Source::Aur {
+                    w.source = Source::Pacman;
+                }
                 Some((o.id, o.from, system))
             };
             let n = self.number();
@@ -718,12 +837,39 @@ impl App {
                     p.jobs.push(n);
                     p.what.extend(what);
                 }
-                None => packs.push(Order { jobs: vec![n], source: w.source, op: w.op, what: what.into_iter().collect() }),
+                None => packs.push(Order { jobs: vec![n], source: w.source, op: w.op, what: what.into_iter().collect(), review: None }),
             }
         }
         for p in packs {
             let _ = self.orders.send(p);
         }
+    }
+
+    /// Fetches the scripts of these and shows them.
+    fn read(&mut self, wants: Vec<Want>) {
+        let wants: Vec<Want> = wants.into_iter().filter(|w| self.job(&w.id).is_none()).collect();
+        let names: Vec<String> = wants.iter().filter_map(|w| Some(self.pkg(&w.id)?.offer(Source::Aur)?.id.clone())).collect();
+        let Some(l) = self.aur.clone().filter(|_| !names.is_empty()) else { return };
+        let n = self.number();
+        self.reading = Some(Reading { n, wants, got: None });
+        self.osk = None;
+        self.tabs[self.tab].retain(|v| !matches!(v, View::Review { .. }));
+        self.tabs[self.tab].push(View::Review { yes: false, down: Scroll::default() });
+        self.bg(move |say| say(Msg::Review(n, aur::prepare(&names, &l))));
+    }
+
+    /// Read, and agreed to.
+    pub fn build(&mut self) {
+        let Some(Reading { wants, got: Some(Ok(r)), .. }) = self.reading.take_if(|x| matches!(x.got, Some(Ok(_)))) else { return };
+        let mut jobs = Vec::new();
+        for w in wants {
+            self.basket.retain(|b| b.id != w.id);
+            let n = self.number();
+            jobs.push(n);
+            self.jobs.push(Job { n, id: w.id, source: Source::Aur, op: w.op, state: State::Waiting });
+        }
+        let _ = self.orders.send(Order { jobs, source: Source::Aur, op: Op::Install, what: vec![], review: Some(r) });
+        self.back();
     }
 
     fn want(&self, id: &str, op: Op) -> Option<Want> {
@@ -736,7 +882,7 @@ impl App {
             return;
         }
         let Some(o) = self.offer(id).filter(|_| self.job(id).is_none()) else { return };
-        let op = match (self.here(id, o.source).is_some(), o.source == Source::Flatpak && self.updates.contains(&o.id)) {
+        let op = match (self.here(id, o.source).is_some(), o.source != Source::Pacman && self.has_update(id)) {
             (false, _) => Op::Install,
             (true, true) => Op::Update,
             (true, false) => Op::Remove,
@@ -763,7 +909,7 @@ impl App {
             text = format!("{}: {}. ", t("Will be removed", "Будет удалено"), names.join(", "));
         }
         text += t("Settings and files of yours stay.", "Ваши настройки и файлы останутся.");
-        let names: Vec<String> = gone.iter().filter(|w| w.source == Source::Pacman).filter_map(|w| Some(self.pkg(&w.id)?.offer(w.source)?.id.clone())).collect();
+        let names: Vec<String> = gone.iter().filter(|w| w.source != Source::Flatpak).filter_map(|w| Some(self.pkg(&w.id)?.offer(w.source)?.id.clone())).collect();
         let wait = !names.is_empty();
         if wait {
             self.bg(move |say| say(Msg::Plan(n, pacman::plan(&names))));
@@ -799,6 +945,9 @@ impl App {
             return self.check_updates();
         }
         let mut then: Vec<Want> = self.updates.iter().filter_map(|u| Some(Want { id: self.pkg(u)?.id.clone(), source: Source::Flatpak, op: Op::Update })).collect();
+        let scripts: Vec<Want> = self.aur_news.iter().filter_map(|n| Some(Want { id: self.pkg(&format!("pacman/{}", n.name))?.id.clone(), source: Source::Aur, op: Op::Update })).collect();
+        let count = scripts.len();
+        then.extend(scripts);
         if self.news.is_empty() {
             return self.go(then);
         }
@@ -806,6 +955,9 @@ impl App {
         let mut text = format!("{}: {}.", t("Packages of the system", "Пакетов системы"), self.news.len());
         if !self.updates.is_empty() {
             text += &format!(" Flatpak: {}.", self.updates.len());
+        }
+        if count > 0 {
+            text += &format!(" AUR: {count}, {}.", t("their scripts are shown first", "сначала покажу их скрипты"));
         }
         if self.news.iter().any(|n| n.name.starts_with("linux-cachyos") || matches!(n.name.as_str(), "linux" | "linux-lts" | "linux-zen")) {
             text += t("\nThe kernel is among them: restart after it.", "\nСреди них ядро: после обновления нужна перезагрузка.");
@@ -863,7 +1015,7 @@ impl App {
     fn halt(&mut self, id: &str) {
         match self.job(id).cloned() {
             // Cut short here a system may be left in halves.
-            Some(Job { source: Source::Pacman, state: State::Going(Step { stage: Stage::Apply, .. }), .. }) => {
+            Some(Job { source: Source::Pacman | Source::Aur, state: State::Going(Step { stage: Stage::Apply, .. }), .. }) => {
                 self.say(t("It is being put into the system: too late to stop", "Уже ставится в систему: прерывать нельзя"))
             }
             Some(Job { state: State::Going(_), .. }) => work::stop(),
@@ -918,7 +1070,7 @@ impl App {
 
     /// Letters of a real keyboard: they are always for the search.
     pub fn text(&mut self, s: &str) {
-        if self.ask.is_some() || matches!(self.view(), View::Shot { .. }) {
+        if self.ask.is_some() || matches!(self.view(), View::Shot { .. } | View::Review { .. }) {
             return;
         }
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
@@ -994,7 +1146,9 @@ impl App {
 
     fn back(&mut self) {
         if self.tabs[self.tab].len() > 1 {
-            self.tabs[self.tab].pop();
+            if let Some(View::Review { .. }) = self.tabs[self.tab].pop() {
+                self.reading = None;
+            }
         } else if self.tab == SEARCH && !self.query.is_empty() {
             self.query.clear();
             self.find();
@@ -1016,6 +1170,7 @@ impl App {
                 _ => None,
             },
             View::Page { id, .. } | View::Shot { id, .. } => Some(id.clone()),
+            View::Review { .. } => None,
         }
     }
 
@@ -1129,6 +1284,24 @@ impl App {
                 }
                 return;
             }
+            View::Review { yes, down } => {
+                let page = 420.0;
+                down.follow = false;
+                match a {
+                    Action::Up => down.to -= 90.0,
+                    Action::Down => down.to += 90.0,
+                    Action::LeftTrigger => down.to -= page,
+                    Action::RightTrigger => down.to += page,
+                    Action::Home => down.to = 0.0,
+                    Action::End => down.to = f32::MAX,
+                    Action::Left => *yes = false,
+                    Action::Right => *yes = true,
+                    Action::Accept if *yes => return self.build(),
+                    Action::Accept => return self.back(),
+                    _ => {}
+                }
+                return;
+            }
             View::Shot { n, .. } => {
                 match a {
                     Action::Left => *n = n.saturating_sub(1),
@@ -1192,7 +1365,9 @@ fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
             let mut keep = left.iter();
             o.jobs.retain(|_| *keep.next().unwrap_or(&true));
             let mut keep = left.iter();
-            o.what.retain(|_| *keep.next().unwrap_or(&true));
+            if o.source != Source::Aur {
+                o.what.retain(|_| *keep.next().unwrap_or(&true));
+            }
         }
         if o.jobs.is_empty() {
             continue;
@@ -1208,6 +1383,7 @@ fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
                 let names: Vec<String> = o.what.iter().map(|w| w.0.clone()).collect();
                 pacman::run(o.op, &names, &mut tell)
             }
+            Source::Aur => o.review.as_ref().map_or(Ok(()), |r| aur::install(r, &mut tell)),
             Source::Flatpak => o.what.iter().try_for_each(|(id, from, system)| flatpak::run(o.op, from, id, *system, &mut tell)),
         };
         say(Msg::Ended(o.jobs.clone(), r));
@@ -1229,6 +1405,7 @@ fn read_catalogue(s: Stores) -> Catalog {
 
 fn read_installed(s: Source) -> InstalledBy {
     match s {
+        Source::Aur => InstalledBy::new(),
         Source::Flatpak => flatpak::installed()
             .into_iter()
             .map(|(id, i)| {
@@ -1279,6 +1456,19 @@ pub fn human(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_closed_half_way() {
+        let mut a = App::new(egui::Context::default());
+        assert!(a.may_close());
+        let step = |stage| State::Going(Step { stage, ..Default::default() });
+        a.jobs.push(Job { n: 1, id: SYSTEM.into(), source: Source::Pacman, op: Op::System, state: step(Stage::Apply) });
+        assert!(!a.may_close() && a.note.is_some());
+        for ok in [step(Stage::Download), State::Waiting, State::Done] {
+            a.jobs[0].state = ok;
+            assert!(a.may_close());
+        }
+    }
 
     #[test]
     fn walking_a_grid() {

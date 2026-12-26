@@ -141,6 +141,44 @@ fn walk() {
     }
     snap(&mut h, "12-done");
     assert!(h.state().jobs.iter().all(|j| j.state == State::Done), "{:?}", h.state().jobs);
+    // From the AUR: found, and its script shown before it is built.
+    for _ in 0..600 {
+        if h.state().aur.is_some() || !h.state().stores.is_some_and(|s| s.pacman) {
+            break;
+        }
+        settle(&mut h, 1);
+    }
+    if h.state().aur.is_some() {
+        let a = h.state_mut();
+        a.query = "visual studio code".into();
+        a.find();
+        a.to_tab(SEARCH);
+        assert!(a.hits.len() > 1);
+        snap(&mut h, "14-aur-search");
+        let a = h.state_mut();
+        a.osk = None;
+        a.open("pacman/visual-studio-code-bin");
+        while a.offer("pacman/visual-studio-code-bin").unwrap().source != crate::catalog::Source::Aur {
+            a.press("pacman/visual-studio-code-bin", crate::app::Do::Other);
+        }
+        snap(&mut h, "15-aur-page");
+        let before = h.state().jobs.len();
+        h.state_mut().press("pacman/visual-studio-code-bin", crate::app::Do::Install);
+        assert!(matches!(h.state().view(), View::Review { .. }) && h.state().jobs.len() == before);
+        for _ in 0..900 {
+            settle(&mut h, 1);
+            if h.state().reading.as_ref().is_some_and(|r| r.got.is_some()) {
+                break;
+            }
+        }
+        snap(&mut h, "16-review");
+        press(&mut h, &[RightTrigger, RightTrigger, RightTrigger]);
+        snap(&mut h, "17-review-down");
+        // "Cancel" is chosen at first.
+        press(&mut h, &[Accept]);
+        assert!(h.state().reading.is_none() && h.state().jobs.len() == before && matches!(h.state().view(), View::Page { .. }));
+        press(&mut h, &[Back]);
+    }
     // Removing asks first, and "No" is chosen.
     let id = h.state().installed_ids()[0].clone();
     h.state_mut().open(&id);
@@ -274,5 +312,62 @@ fn real_pacman() {
         wait(&mut a, "system", &quiet);
         println!("{:?}", a.jobs.last());
         assert_eq!(a.jobs.last().unwrap().state, State::Done);
+    }
+}
+
+/// Building from the AUR for real, in the virtual machine only.
+#[test]
+#[ignore]
+fn real_aur() {
+    use crate::app::Do;
+    use crate::catalog::Source;
+    assert!(std::path::Path::new("/etc/lavka-vm").exists(), "only in the virtual machine");
+    unsafe { std::env::set_var("LAVKA_NO_GAMEPAD", "1") };
+    crate::i18n::set_ru(true);
+    let mut a = App::new(egui::Context::default());
+    let mut seen: Vec<String> = Vec::new();
+    let mut wait = |a: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(a) {
+            a.pump();
+            for j in &a.jobs {
+                let s = format!("{} {:?} {:?}", j.id, j.op, j.state);
+                if !seen.contains(&s) {
+                    println!("  {s}");
+                    seen.push(s);
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(400), "{what}: waited too long");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("{what}: {:?}, {:?}", t.elapsed(), a.note.as_ref().map(|n| &n.0));
+    };
+    wait(&mut a, "read", &|a| a.cat.is_some() && a.aur.is_some() && a.installed.contains_key(&Source::Pacman));
+    println!("{} in the AUR", a.aur.as_ref().unwrap().len());
+    for name in std::env::var("LAVKA_TRY").expect("LAVKA_TRY=names").split(' ') {
+        let id = format!("pacman/{name}");
+        println!("== {name}");
+        a.open(&id);
+        wait(&mut a, "newer looked for", &|a| !a.is_here(&id) || a.has_update(&id));
+        let what = if a.is_here(&id) { Do::Update } else { Do::Install };
+        a.press(&id, what);
+        wait(&mut a, "scripts", &|a| a.reading.as_ref().is_some_and(|r| r.got.is_some()));
+        match a.reading.as_ref().unwrap().got.as_ref().unwrap() {
+            Ok(r) => println!("repo {:?}; {:?}", r.repo, r.bases.iter().map(|b| (&b.name, &b.names, b.along, b.diff.as_ref().map(String::len), b.files.len(), &b.hosts)).collect::<Vec<_>>()),
+            Err(e) => {
+                println!("cannot: {e}");
+                a.handle(Back);
+                continue;
+            }
+        }
+        a.handle(Right);
+        a.handle(Accept);
+        wait(&mut a, "build", &|a| a.idle());
+        let j = a.jobs.last().unwrap().clone();
+        println!("{:?}", j.state);
+        if j.state == State::Done {
+            wait(&mut a, "seen as installed", &|a| a.is_here(&id));
+            println!("{:?} {:?}", a.buttons(&id), a.offer(&id));
+        }
     }
 }

@@ -16,6 +16,8 @@ use crate::pacman::Info;
 pub enum Source {
     Pacman,
     Flatpak,
+    /// Scripts by anybody, built here.
+    Aur,
 }
 
 impl Source {
@@ -23,6 +25,7 @@ impl Source {
         match self {
             Source::Pacman => "pacman",
             Source::Flatpak => "Flatpak",
+            Source::Aur => "AUR",
         }
     }
 }
@@ -92,7 +95,7 @@ impl Catalog {
         let mut by_id: HashMap<String, usize> = all.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect();
         for (i, p) in all.iter().enumerate() {
             for o in &p.offers {
-                let k = if o.source == Source::Pacman { format!("pacman/{}", o.id) } else { o.id.clone() };
+                let k = if o.source != Source::Flatpak { format!("pacman/{}", o.id) } else { o.id.clone() };
                 by_id.entry(k).or_insert(i);
             }
         }
@@ -105,6 +108,20 @@ impl Catalog {
             }
         }
         Catalog { all: all.into_iter().map(Arc::new).collect(), by_id }
+    }
+
+    /// The shelves' programs that pacman lacks and the AUR has.
+    pub fn with_aur(&self, l: &crate::aur::List) -> Catalog {
+        let mut all: Vec<Pkg> = self.all.iter().map(|p| (**p).clone()).collect();
+        for (id, name) in crate::picks::ALIKE {
+            if let Some(&i) = self.by_id.get(*id)
+                && all[i].offers.iter().all(|o| o.source == Source::Flatpak)
+                && let Some(o) = l.offer(name)
+            {
+                all[i].offers.push(o);
+            }
+        }
+        Catalog::new(all)
     }
 
     pub fn get(&self, id: &str) -> Option<&Arc<Pkg>> {
