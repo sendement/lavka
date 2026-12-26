@@ -371,3 +371,159 @@ fn real_aur() {
         }
     }
 }
+
+/// NixOS for real, in the virtual machine only: installing two by one
+/// rebuild, trying one, removing, the step back.
+#[test]
+#[ignore]
+fn real_nix() {
+    use crate::app::Do;
+    use crate::catalog::Source;
+    assert!(std::path::Path::new("/etc/lavka-vm").exists(), "only in the virtual machine");
+    unsafe { std::env::set_var("LAVKA_NO_GAMEPAD", "1") };
+    crate::i18n::set_ru(true);
+    let mut a = App::new(egui::Context::default());
+    let mut seen: Vec<String> = Vec::new();
+    let mut wait = |a: &mut App, what: &str, done: &dyn Fn(&App) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(a) {
+            a.pump();
+            for j in &a.jobs {
+                let s = format!("{} {:?} {:?}", j.id, j.op, j.state);
+                if !seen.contains(&s) {
+                    println!("  {s}");
+                    seen.push(s);
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(500), "{what}: waited too long");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("{what}: {:?}, {:?}", t.elapsed(), a.note.as_ref().map(|n| &n.0));
+    };
+    wait(&mut a, "read", &|a| a.nix.is_some() && a.cat.as_ref().is_some_and(|c| c.all.len() > 1000) && a.installed.contains_key(&Source::Nix) && a.checking == 0 && !a.fetching);
+    println!("{:?}, news {:?}", a.stores, a.news);
+    println!("own {:?}", a.installed_ids().iter().map(|i| (i, a.buttons(i))).collect::<Vec<_>>());
+    let names = std::env::var("LAVKA_TRY").unwrap_or_else(|_| "geany kdePackages.kcalc".into());
+    let ids: Vec<String> = names.split(' ').map(|n| a.pkg(&format!("nix/{n}")).unwrap_or_else(|| panic!("no {n}")).id.clone()).collect();
+    println!("{ids:?}: {:?}", a.buttons(&ids[0]));
+    let only = std::env::var("LAVKA_ONLY").unwrap_or_default();
+    let on = |s: &str| only.is_empty() || only.split(' ').any(|o| o == s);
+    let last = |a: &App| println!("{:?}", a.jobs.last().map(|j| (&j.id, &j.state)));
+    if on("try") {
+        a.press(&ids[0], Do::Try);
+        wait(&mut a, "try", &|a| a.idle());
+        last(&a);
+    }
+    if on("install") {
+        ids.iter().for_each(|i| a.toggle_basket(i));
+        a.to_tab(BASKET);
+        a.handle(Accept);
+        if let Some(q) = &a.ask {
+            println!("{}\n{}", q.title, q.text);
+            return;
+        }
+        wait(&mut a, "install", &|a| a.idle());
+        last(&a);
+        if !matches!(a.jobs.last().unwrap().state, State::Done) {
+            return;
+        }
+        wait(&mut a, "seen as installed", &|a| ids.iter().all(|i| a.is_here(i)));
+        println!("{:?} back {:?}", a.buttons(&ids[0]), a.before);
+    }
+    if on("remove") {
+        a.press(&ids[0], Do::Remove);
+        println!("{}", a.ask.as_ref().unwrap().text);
+        a.handle(Right);
+        a.handle(Accept);
+        wait(&mut a, "remove", &|a| a.idle());
+        last(&a);
+        wait(&mut a, "gone", &|a| !a.is_here(&ids[0]));
+    }
+    if on("back") {
+        a.to_tab(BASKET);
+        let at = a.lines().iter().position(|l| *l == crate::app::Line::Back).expect("the step back");
+        (0..at).for_each(|_| a.handle(Down));
+        a.handle(Accept);
+        println!("{}", a.ask.as_ref().unwrap().text);
+        a.handle(Right);
+        a.handle(Accept);
+        wait(&mut a, "back", &|a| a.idle());
+        last(&a);
+        wait(&mut a, "here again", &|a| a.is_here(&ids[0]));
+    }
+    if on("stop") {
+        let big = a.pkg("nix/blender").unwrap().id.clone();
+        a.press(&big, Do::Install);
+        wait(&mut a, "downloads", &|a| matches!(&a.jobs.last().unwrap().state, State::Going(s) if s.part.is_some_and(|p| p.0 > 0)));
+        a.press(&big, Do::Stop);
+        wait(&mut a, "stop", &|a| a.idle());
+        last(&a);
+        assert!(!a.is_here(&big));
+    }
+    if on("update") {
+        // The newest is here already: a rebuild is tried all the same.
+        a.news = vec![crate::pacman::New { name: "NixOS".into(), from: "1".into(), to: "2".into() }];
+        a.ask_updates();
+        println!("{:?}", a.ask.as_ref().map(|q| &q.text));
+        a.handle(Right);
+        a.handle(Accept);
+        wait(&mut a, "update", &|a| a.idle());
+        last(&a);
+    }
+}
+
+/// How it looks on NixOS, drawn anywhere: LAVKA_NIX=packages.json.br.
+#[test]
+#[ignore]
+fn nix_look() {
+    use crate::app::{Do, Installed, Msg, Stores};
+    use crate::catalog::{self, Source};
+    unsafe {
+        std::env::set_var("LAVKA_DRY_RUN", "1");
+        std::env::set_var("LAVKA_NO_GAMEPAD", "1");
+    }
+    crate::i18n::set_ru(true);
+    let mut h: H = Harness::builder().with_size([1280.0, 800.0]).with_step_dt(0.05).wgpu().build_eframe(|cc| {
+        crate::fonts::install(&cc.egui_ctx);
+        App::new(cc.egui_ctx.clone())
+    });
+    while h.state().cat.is_none() || h.state().checking > 0 || h.state().installed.len() < 2 || h.state().aur.is_none() {
+        settle(&mut h, 5);
+    }
+    settle(&mut h, 40);
+    let l = crate::nix::whole(&std::env::var("LAVKA_NIX").expect("LAVKA_NIX=packages.json.br"));
+    let c = catalog::only_words(catalog::merge_nix(catalog::load(&catalog::flatpak_dirs(), "ru"), &l));
+    let a = h.state_mut();
+    (a.aur, a.updates, a.aur_news) = (None, vec![], vec![]);
+    a.installed.clear();
+    a.stores = Some(Stores { nix: true, ..Default::default() });
+    let one = |chosen, s: &str| (s.to_owned(), Installed { chosen, system: true, launcher: Some("/x.desktop".into()), ..Default::default() });
+    a.hear(Msg::Nix(l));
+    a.hear(Msg::Catalog(c));
+    a.hear(Msg::Installed(Source::Nix, [one(true, "krita"), one(true, "kcalc"), one(false, "vlc"), one(false, "foot")].into()));
+    a.hear(Msg::News(Some(vec![crate::pacman::New { name: "NixOS".into(), from: "26.11.3221.1fbe61b".into(), to: "a70507a".into() }])));
+    a.before = Some((vec!["gimp".into()], vec!["krita".into()]));
+    settle(&mut h, 60);
+    snap(&mut h, "30-nix-home");
+    for (id, name) in [("org.inkscape.Inkscape", "31-nix-page"), ("org.videolan.VLC", "32-nix-own")] {
+        h.state_mut().open(id);
+        settle(&mut h, 60);
+        snap(&mut h, name);
+        press(&mut h, &[Back]);
+    }
+    assert!(!h.state().buttons("org.videolan.VLC").contains(&Do::Remove));
+    h.state_mut().to_tab(crate::app::INSTALLED);
+    settle(&mut h, 30);
+    snap(&mut h, "33-nix-installed");
+    press(&mut h, &[Accept]);
+    snap(&mut h, "34-nix-update");
+    press(&mut h, &[Back]);
+    h.state_mut().ask_to_join();
+    settle(&mut h, 5);
+    snap(&mut h, "35-nix-join");
+    press(&mut h, &[Accept]);
+    h.state_mut().to_tab(BASKET);
+    settle(&mut h, 10);
+    press(&mut h, &[Accept]);
+    snap(&mut h, "36-nix-back");
+}

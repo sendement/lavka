@@ -14,7 +14,7 @@ use crate::input::{Action, Input, PadKind};
 use crate::osk::Osk;
 use crate::pacman::{self, New, Own, Plan};
 use crate::work::{self, Op, Stage, Step};
-use crate::{aur, desktop, flatpak, picks, search};
+use crate::{aur, desktop, flatpak, nix, picks, search};
 
 /// An installed one, of whatever store.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +38,7 @@ type InstalledBy = HashMap<String, Installed>;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stores {
     pub pacman: bool,
+    pub nix: bool,
     pub flatpak: bool,
 }
 
@@ -56,6 +57,7 @@ pub enum Msg {
     Updates(Option<Vec<String>>),
     News(Option<Vec<New>>),
     Aur(aur::List),
+    Nix(nix::List),
     AurNews(Vec<New>),
     Review(u64, Result<aur::Review, String>),
     Sizes(String, Option<(String, String)>),
@@ -66,6 +68,8 @@ pub enum Msg {
     Began(Vec<u64>),
     Step(Vec<u64>, Step),
     Ended(Vec<u64>, Result<(), String>),
+    /// Something to be told besides.
+    Hint(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -174,6 +178,8 @@ pub enum Do {
     Site,
     /// The other store it can be taken from.
     Other,
+    /// Started without installing.
+    Try,
 }
 
 /// Lines of the basket's screen.
@@ -183,6 +189,8 @@ pub enum Line {
     Want(String),
     Job(u64),
     Clear,
+    /// NixOS: the programs as they were.
+    Back,
 }
 
 /// What is read before building.
@@ -215,6 +223,9 @@ pub struct App {
     pub updates: Vec<String>,
     /// The system's packages with something newer.
     pub news: Vec<New>,
+    pub nix: Option<Arc<nix::List>>,
+    /// NixOS: what the step back would bring and take.
+    pub before: Option<(Vec<String>, Vec<String>)>,
     pub aur: Option<Arc<aur::List>>,
     /// Those from the AUR with something newer.
     pub aur_news: Vec<New>,
@@ -278,6 +289,8 @@ impl App {
             extra: HashMap::new(),
             updates: Vec::new(),
             news: Vec::new(),
+            nix: None,
+            before: None,
             aur: None,
             aur_news: Vec::new(),
             reading: None,
@@ -324,9 +337,12 @@ impl App {
 
     fn read_all(&self) {
         self.bg(|say| {
-            let stores = Stores { pacman: pacman::there(), flatpak: flatpak::there() };
+            let stores = Stores { pacman: pacman::there(), nix: nix::there(), flatpak: flatpak::there() };
             say(Msg::Stores(stores));
-            say(Msg::Catalog(read_catalogue(stores)));
+            tell_catalogue(stores, false, say);
+            if stores.nix {
+                freshen_nix(stores, say);
+            }
         });
         std::thread::spawn(crate::images::tidy);
     }
@@ -345,16 +361,23 @@ impl App {
             self.checking += 1;
             self.bg(|say| say(Msg::News(pacman::updates())));
         }
+        if s.nix {
+            self.checking += 1;
+            self.bg(|say| say(Msg::News(Some(nix::newer().map(|(from, to)| New { name: "NixOS".into(), from, to }).into_iter().collect()))));
+        }
     }
 
     pub fn fetch(&mut self) {
-        let Some(stores) = self.stores.filter(|s| s.flatpak && !self.fetching) else { return };
+        let Some(stores) = self.stores.filter(|s| (s.flatpak || s.nix) && !self.fetching) else { return };
         self.fetching = true;
         self.fetch_error = None;
         self.bg(move |say| {
+            if !stores.flatpak {
+                return freshen_nix(stores, say);
+            }
             let r = flatpak::fetch_catalogue(&mut |_| {});
             if r.is_ok() {
-                say(Msg::Catalog(read_catalogue(stores)));
+                tell_catalogue(stores, false, say);
             }
             say(Msg::Fetch(Some(r)));
         });
@@ -443,6 +466,27 @@ impl App {
         self.installed.get(&s)?.get(&o.id)
     }
 
+    /// May be removed here: on NixOS only what Lavka itself has put in.
+    pub fn ours(&self, o: &Offer) -> bool {
+        o.source != Source::Nix || self.own_of(o).is_some_and(|i| i.chosen)
+    }
+
+    /// Installed ones of NixOS by the names its list has for them.
+    fn nix_names(&mut self) {
+        let (Some(l), Some(all)) = (&self.nix, self.installed.get_mut(&Source::Nix)) else { return };
+        for (name, i) in std::mem::take(all) {
+            let attr = l.attr(&name).map_or(name, |e| e.attr.clone());
+            let e = all.entry(attr).or_default();
+            // Named in Lavka's file and seen in the menu: one of both.
+            let chosen = e.chosen || i.chosen;
+            if e.launcher.is_none() {
+                *e = i;
+            }
+            e.chosen = chosen;
+        }
+        self.extras();
+    }
+
     pub fn here(&self, id: &str, s: Source) -> Option<&Installed> {
         self.own_of(self.pkg(id)?.offer(s)?)
     }
@@ -464,6 +508,7 @@ impl App {
         self.pkg(id).is_some_and(|p| {
             p.offers.iter().any(|o| match o.source {
                 Source::Flatpak => self.updates.contains(&o.id),
+                Source::Nix => false,
                 Source::Pacman => self.news.iter().any(|n| n.name == o.id),
                 Source::Aur => self.aur_news.iter().any(|n| n.name == o.id),
             })
@@ -485,9 +530,9 @@ impl App {
         let mut seen = HashSet::new();
         for (s, all) in &self.installed {
             for (name, i) in all {
-                let key = if *s == Source::Pacman { format!("pacman/{name}") } else { name.clone() };
+                let key = catalog::key(*s, name);
                 let Some(p) = self.pkg(&key) else { continue };
-                let shown = *s == Source::Flatpak || (p.program || i.launcher.is_some()) && (i.chosen || self.all) || i.chosen && self.all;
+                let shown = *s == Source::Flatpak || *s == Source::Nix && (i.chosen || i.launcher.is_some()) || (p.program || i.launcher.is_some()) && (i.chosen || self.all) || i.chosen && self.all;
                 if shown && seen.insert(p.id.clone()) {
                     v.push((!self.has_update(&p.id), p.name.to_lowercase(), p.id.clone()));
                 }
@@ -516,9 +561,15 @@ impl App {
             if o.source != Source::Pacman && self.has_update(id) {
                 v.push(Do::Update);
             }
-            v.push(Do::Remove);
+            if self.ours(&o) {
+                v.push(Do::Remove);
+            }
         } else {
             v.extend([Do::Install, Do::Basket]);
+            // What needs more than itself would not work so.
+            if o.source == Source::Nix && nix::special(&o.id).is_none() && self.nix.as_ref().and_then(|l| l.get(&o.id)).is_some_and(|e| e.main) {
+                v.push(Do::Try);
+            }
         }
         if p.offers.len() > 1 && self.job(id).is_none() {
             v.push(Do::Other);
@@ -538,6 +589,9 @@ impl App {
         v.extend(self.jobs.iter().rev().map(|j| Line::Job(j.n)));
         if self.jobs.iter().any(|j| !j.active()) {
             v.push(Line::Clear);
+        }
+        if self.before.is_some() && !self.jobs.iter().any(Job::active) {
+            v.push(Line::Back);
         }
         v
     }
@@ -590,6 +644,9 @@ impl App {
                     self.read_installed(Source::Pacman);
                     self.read_aur();
                 }
+                if s.nix {
+                    self.read_installed(Source::Nix);
+                }
                 self.check_updates();
             }
             Msg::Catalog(c) => {
@@ -617,8 +674,16 @@ impl App {
                     }
                 }
             }
+            Msg::Nix(l) => {
+                self.nix = Some(Arc::new(l));
+                self.nix_names();
+            }
             Msg::Installed(s, m) => {
                 self.installed.insert(s, m);
+                if s == Source::Nix {
+                    self.before = nix::back();
+                    self.nix_names();
+                }
                 self.extras();
                 if s == Source::Pacman {
                     self.check_aur();
@@ -661,7 +726,7 @@ impl App {
                 self.sizes.insert(id, s);
             }
             Msg::Fetch(r) => {
-                self.fetching = false;
+                self.fetching = r.is_none();
                 if let Some(Err(e)) = &r {
                     self.say(format!("Flathub: {e}"));
                 }
@@ -670,6 +735,7 @@ impl App {
             Msg::Began(n) => n.iter().for_each(|n| self.set(*n, State::Going(Step::default()))),
             Msg::Step(n, s) => n.iter().for_each(|n| self.set(*n, State::Going(s.clone()))),
             Msg::Ended(all, r) => self.ended(all, r),
+            Msg::Hint(s) => self.say(s),
         }
     }
 
@@ -689,10 +755,18 @@ impl App {
                 if first.op == Op::System && !work::dry() {
                     self.news.clear();
                 }
+                if first.op == Op::Try
+                    && let Some(o) = self.pkg(&first.id).and_then(|p| p.offer(Source::Nix).cloned())
+                {
+                    nix::start(&o.id);
+                }
                 self.say(match first.op {
                     Op::Install => format!("{}: {names}", t("Installed", "Установлено")),
                     Op::Update => format!("{}: {names}", t("Updated", "Обновлено")),
                     Op::Remove => format!("{}: {names}", t("Removed", "Удалено")),
+                    Op::Back => t("Programs are as they were before", "Программы как были до этого").into(),
+                    Op::Try => format!("{}: {names}", t("Starting without installing", "Запускаю без установки")),
+                    Op::System if first.source == Source::Nix => t("The system is updated. A new kernel, if any, works after a restart", "Система обновлена. Новое ядро, если оно было, заработает после перезагрузки").into(),
                     Op::System if pacman::restart_wanted() => t("The system is updated. Restart the computer: the kernel is new", "Система обновлена. Перезагрузите компьютер: сменилось ядро").into(),
                     Op::System => t("The system is updated", "Система обновлена").into(),
                 });
@@ -705,7 +779,7 @@ impl App {
             if first.op == Op::System
                 && let Some(s) = self.stores
             {
-                self.bg(move |say| say(Msg::Catalog(read_catalogue(s))));
+                self.bg(move |say| tell_catalogue(s, false, say));
             }
         }
     }
@@ -721,7 +795,7 @@ impl App {
         self.extra.clear();
         for (s, all) in &self.installed {
             for (name, i) in all {
-                let id = if *s == Source::Pacman { format!("pacman/{name}") } else { name.clone() };
+                let id = catalog::key(*s, name);
                 if self.cat.as_ref().is_some_and(|c| c.get(&id).is_some()) {
                     continue;
                 }
@@ -786,7 +860,7 @@ impl App {
             _ => None,
         };
         match self.jobs.iter().find_map(going) {
-            Some((Source::Pacman | Source::Aur, Stage::Apply)) => {
+            Some((Source::Pacman | Source::Aur | Source::Nix, Stage::Apply)) => {
                 self.say(t("The system is being changed: wait a little and close me then", "Система сейчас меняется: подождите немного и закройте меня потом"));
                 false
             }
@@ -806,6 +880,9 @@ impl App {
     /// Sends the wishes to work: each of Flatpak's by itself, pacman's
     /// together.
     pub fn go(&mut self, all: Vec<Want>) {
+        if all.iter().any(|w| w.source == Source::Nix && w.op != Op::Try) && !work::dry() && !nix::joined() {
+            return self.ask_to_join();
+        }
         let mut packs: Vec<Order> = Vec::new();
         // Scripts are read first.
         let (read, all): (Vec<Want>, Vec<Want>) = all.into_iter().partition(|w| w.source == Source::Aur && matches!(w.op, Op::Install | Op::Update));
@@ -815,16 +892,33 @@ impl App {
             if self.job(&w.id).is_some() {
                 continue;
             }
-            let what = if w.op == Op::System {
+            let what = if matches!(w.op, Op::System | Op::Back) {
                 None
             } else {
                 let Some(o) = self.pkg(&w.id).and_then(|p| p.offer(w.source).cloned()) else { continue };
                 let there = self.own_of(&o);
                 // Already so: nothing to do.
-                if (w.op == Op::Install) == there.is_some() {
+                if (w.op == Op::Install) == there.is_some() && w.op != Op::Try || w.op == Op::Remove && !self.ours(&o) {
                     continue;
                 }
                 let system = there.is_some_and(|i| i.system);
+                // What is Nix's is told about it here: if it is closed, and
+                // if it goes.
+                if w.source == Source::Nix {
+                    let closed = self.nix.as_ref().and_then(|l| l.get(&o.id)).is_some_and(|e| e.unfree);
+                    let n = self.number();
+                    self.jobs.push(Job { n, id: w.id, source: w.source, op: w.op, state: State::Waiting });
+                    let what = (o.id, if closed { "closed".to_owned() } else { String::new() }, w.op == Op::Remove);
+                    // All of them by one rebuild, with one password.
+                    match packs.iter_mut().find(|p| p.source == Source::Nix && matches!(p.op, Op::Install | Op::Remove) && w.op != Op::Try) {
+                        Some(p) => {
+                            p.jobs.push(n);
+                            p.what.push(what);
+                        }
+                        None => packs.push(Order { jobs: vec![n], source: w.source, op: w.op, what: vec![what], review: None }),
+                    }
+                    continue;
+                }
                 if w.source == Source::Aur {
                     w.source = Source::Pacman;
                 }
@@ -882,6 +976,9 @@ impl App {
             return;
         }
         let Some(o) = self.offer(id).filter(|_| self.job(id).is_none()) else { return };
+        if self.here(id, o.source).is_some() && !self.ours(&o) {
+            return self.say(t("It is from your own configuration: remove it there", "Она из ваших настроек системы: убирается там же"));
+        }
         let op = match (self.here(id, o.source).is_some(), o.source != Source::Pacman && self.has_update(id)) {
             (false, _) => Op::Install,
             (true, true) => Op::Update,
@@ -909,7 +1006,7 @@ impl App {
             text = format!("{}: {}. ", t("Will be removed", "Будет удалено"), names.join(", "));
         }
         text += t("Settings and files of yours stay.", "Ваши настройки и файлы останутся.");
-        let names: Vec<String> = gone.iter().filter(|w| w.source != Source::Flatpak).filter_map(|w| Some(self.pkg(&w.id)?.offer(w.source)?.id.clone())).collect();
+        let names: Vec<String> = gone.iter().filter(|w| matches!(w.source, Source::Pacman | Source::Aur)).filter_map(|w| Some(self.pkg(&w.id)?.offer(w.source)?.id.clone())).collect();
         let wait = !names.is_empty();
         if wait {
             self.bg(move |say| say(Msg::Plan(n, pacman::plan(&names))));
@@ -951,6 +1048,9 @@ impl App {
         if self.news.is_empty() {
             return self.go(then);
         }
+        if self.stores.is_some_and(|s| s.nix) {
+            return self.ask_nixos(then);
+        }
         then.insert(0, Want { id: SYSTEM.into(), source: Source::Pacman, op: Op::System });
         let mut text = format!("{}: {}.", t("Packages of the system", "Пакетов системы"), self.news.len());
         if !self.updates.is_empty() {
@@ -967,8 +1067,48 @@ impl App {
         self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
     }
 
+    /// NixOS: the whole system goes to the channel's newest.
+    fn ask_nixos(&mut self, mut then: Vec<Want>) {
+        then.insert(0, Want { id: SYSTEM.into(), source: Source::Nix, op: Op::System });
+        let mut text = format!("NixOS: {} → {}.", self.news[0].from, self.news[0].to);
+        if !self.updates.is_empty() {
+            text += &format!(" Flatpak: {}.", self.updates.len());
+        }
+        text += t(
+            "\nThe whole system is built anew from its channel, with all that your configuration names. If it does not come together, nothing changes; the old version stays in the boot menu.",
+            "\nВся система соберётся заново из своего канала, со всем, что названо в ваших настройках. Не соберётся — ничего не изменится; прежняя версия останется в меню загрузки.",
+        );
+        let n = self.number();
+        self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
+    }
+
+    /// Lavka's file is not named in the user's configuration, and that one
+    /// is theirs to change.
+    pub fn ask_to_join(&mut self) {
+        let n = self.number();
+        let text = format!("{}\n\n{}", t("Lavka keeps its programs in a file of its own and does not touch yours, so one line is needed from you.", "Lavka держит свои программы в отдельном файле и ваши не трогает, поэтому нужна одна строчка от вас."), nix::how_to_join());
+        self.ask = Some(Ask { n, title: t("One line, once", "Одна строчка, один раз").into(), text, yes: "", on_yes: false, wait: false, no: true, warn: String::new(), then: vec![], flathub: false });
+    }
+
+    /// NixOS: the programs as before the last change.
+    fn ask_back(&mut self) {
+        let Some((come, gone)) = self.before.clone() else { return };
+        let list = |v: &[String]| v.iter().map(|a| self.name(&self.pkg(&catalog::key(Source::Nix, a)).map_or_else(|| a.clone(), |p| p.id.clone()))).collect::<Vec<_>>().join(", ");
+        let mut text = Vec::new();
+        if !come.is_empty() {
+            text.push(format!("{}: {}.", t("Will come back", "Вернутся"), list(&come)));
+        }
+        if !gone.is_empty() {
+            text.push(format!("{}: {}.", t("Will be removed", "Уйдут"), list(&gone)));
+        }
+        let then = vec![Want { id: SYSTEM.into(), source: Source::Nix, op: Op::Back }];
+        let n = self.number();
+        self.ask = Some(Ask { n, title: t("Undo the last change?", "Отменить последнее изменение?").into(), text: text.join("\n"), yes: t("Undo", "Вернуть"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
+    }
+
     pub fn press(&mut self, id: &str, what: Do) {
         match what {
+            Do::Try => self.go(vec![Want { id: id.into(), source: Source::Nix, op: Op::Try }]),
             Do::Install => self.go(self.want(id, Op::Install).into_iter().collect()),
             Do::Update => self.go(self.want(id, Op::Update).into_iter().collect()),
             Do::Open => {
@@ -1015,7 +1155,7 @@ impl App {
     fn halt(&mut self, id: &str) {
         match self.job(id).cloned() {
             // Cut short here a system may be left in halves.
-            Some(Job { source: Source::Pacman | Source::Aur, state: State::Going(Step { stage: Stage::Apply, .. }), .. }) => {
+            Some(Job { source: Source::Pacman | Source::Aur | Source::Nix, state: State::Going(Step { stage: Stage::Apply, .. }), .. }) => {
                 self.say(t("It is being put into the system: too late to stop", "Уже ставится в систему: прерывать нельзя"))
             }
             Some(Job { state: State::Going(_), .. }) => work::stop(),
@@ -1245,6 +1385,7 @@ impl App {
                 match (line, a) {
                     (Some(Line::Apply), Action::Accept) => return self.apply(),
                     (Some(Line::Clear), Action::Accept) => return self.jobs.retain(Job::active),
+                    (Some(Line::Back), Action::Accept) => return self.ask_back(),
                     (Some(Line::Job(_)), Action::Select) => {
                         if let Some(id) = chosen {
                             self.halt(&id);
@@ -1378,15 +1519,32 @@ fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
         };
         say(Msg::Began(o.jobs.clone()));
         let mut tell = |s| say(Msg::Step(o.jobs.clone(), s));
+        let mut hint = None;
         let r = match o.source {
             Source::Pacman => {
                 let names: Vec<String> = o.what.iter().map(|w| w.0.clone()).collect();
                 pacman::run(o.op, &names, &mut tell)
             }
+            Source::Nix => {
+                let names = |gone: bool| o.what.iter().filter(move |w| w.2 == gone);
+                let work = match o.op {
+                    Op::Try => None,
+                    Op::System => Some(nix::Work::Update),
+                    Op::Back => Some(nix::Work::Back),
+                    _ => Some(nix::Work::Change { add: names(false).map(|w| (w.0.clone(), !w.1.is_empty())).collect(), gone: names(true).map(|w| w.0.clone()).collect() }),
+                };
+                match work {
+                    None => o.what.iter().try_for_each(|w| nix::fetch(&w.0, &mut tell)),
+                    Some(w) => nix::run(&w, &mut tell).map(|word| hint = word),
+                }
+            }
             Source::Aur => o.review.as_ref().map_or(Ok(()), |r| aur::install(r, &mut tell)),
             Source::Flatpak => o.what.iter().try_for_each(|(id, from, system)| flatpak::run(o.op, from, id, *system, &mut tell)),
         };
         say(Msg::Ended(o.jobs.clone(), r));
+        if let Some(h) = hint {
+            say(Msg::Hint(h));
+        }
     }
 }
 
@@ -1394,18 +1552,64 @@ fn lang() -> &'static str {
     if i18n::ru() { "ru" } else { "en" }
 }
 
-fn read_catalogue(s: Stores) -> Catalog {
+/// Reads all there is of the lists and tells it.
+fn tell_catalogue(s: Stores, words: bool, say: &dyn Fn(Msg)) {
     std::thread::scope(|x| {
         let flat = x.spawn(|| if s.flatpak { catalog::load(&catalog::flatpak_dirs(), lang()) } else { Vec::new() });
         let parts = x.spawn(|| if s.pacman { catalog::arch(lang()) } else { Vec::new() });
+        let list = if s.nix { nix::list(false) } else { None };
         let infos = if s.pacman { pacman::all() } else { Vec::new() };
-        catalog::merge(flat.join().unwrap_or_default(), parts.join().unwrap_or_default(), infos)
+        let mut flat = flat.join().unwrap_or_default();
+        let Some(l) = list else {
+            return say(Msg::Catalog(catalog::merge(flat, parts.join().unwrap_or_default(), infos)));
+        };
+        // Without Flathub there still are its words and pictures.
+        let bare = flat.is_empty();
+        if bare {
+            flat = catalog::flathub_words(lang(), words);
+        }
+        let c = catalog::merge_nix(flat, &l);
+        say(Msg::Nix(l));
+        say(Msg::Catalog(if bare { catalog::only_words(c) } else { c }));
     })
+}
+
+/// A newer list of Nix's; the first one is waited for on the screen.
+fn freshen_nix(s: Stores, say: &dyn Fn(Msg)) {
+    let first = nix::list(false).is_none();
+    if first {
+        say(Msg::Fetch(None));
+    }
+    let got = nix::list(true).is_some();
+    if got || !first {
+        tell_catalogue(s, true, say);
+    }
+    if first {
+        say(Msg::Fetch(Some(if got { Ok(()) } else { Err(t("The list did not download: is there a network?", "Список не скачался: есть ли сеть?").into()) })));
+    }
 }
 
 fn read_installed(s: Source) -> InstalledBy {
     match s {
         Source::Aur => InstalledBy::new(),
+        Source::Nix => {
+            let blank = |name: &String| (name.clone(), Installed { system: true, chosen: true, ..Default::default() });
+            let mut all: InstalledBy = nix::chosen().iter().map(blank).collect();
+            for (who, version, f) in nix::launchers() {
+                let Some(l) = desktop::read(&f.to_string_lossy(), lang()).filter(|l| !l.hidden) else { continue };
+                let name = all.keys().find(|k| nix::last(k) == who).cloned().unwrap_or(who.clone());
+                let i = all.entry(name).or_insert_with(|| Installed { system: true, ..Default::default() });
+                // Of a few the one called most like the package.
+                let fit = |f: &std::path::Path| (!f.to_string_lossy().contains(&who), f.as_os_str().len());
+                if i.launcher.as_ref().is_some_and(|had| fit(had) <= fit(&f)) {
+                    continue;
+                }
+                (i.name, i.about, i.version) = (l.name, l.about, version);
+                i.icon = desktop::icon(&l.icon).map(Art::File);
+                i.launcher = Some(f);
+            }
+            all
+        }
         Source::Flatpak => flatpak::installed()
             .into_iter()
             .map(|(id, i)| {

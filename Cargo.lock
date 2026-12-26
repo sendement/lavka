@@ -2013,6 +2013,7 @@ dependencies = [
 name = "lavka"
 version = "0.1.0"
 dependencies = [
+ "brotli-decompressor",
  "crossbeam-channel",
  "dirs",
  "eframe",

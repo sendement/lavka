@@ -238,6 +238,7 @@ pub fn run(op: Op, names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), S
         }
         Op::System => &["-Syu", "--noconfirm"],
         // Of one alone Arch may break.
+        Op::Back | Op::Try => return Err(String::new()),
         Op::Update => return Err(t("It is updated with the system", "Обновляется вместе с системой").into()),
     };
     root(what, if op == Op::System { &[] } else { names }, tell)

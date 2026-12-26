@@ -15,6 +15,10 @@ pub enum Op {
     Remove,
     /// All of the system's packages at once.
     System,
+    /// NixOS: the programs as they were before the last change.
+    Back,
+    /// NixOS: started without installing.
+    Try,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

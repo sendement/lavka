@@ -11,10 +11,11 @@ use quick_xml::events::Event;
 
 use crate::pacman::Info;
 
-/// Which store a program is from. Nix is to come.
+/// Which store a program is from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
     Pacman,
+    Nix,
     Flatpak,
     /// Scripts by anybody, built here.
     Aur,
@@ -24,6 +25,7 @@ impl Source {
     pub fn name(self) -> &'static str {
         match self {
             Source::Pacman => "pacman",
+            Source::Nix => "Nix",
             Source::Flatpak => "Flatpak",
             Source::Aur => "AUR",
         }
@@ -95,14 +97,15 @@ impl Catalog {
         let mut by_id: HashMap<String, usize> = all.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect();
         for (i, p) in all.iter().enumerate() {
             for o in &p.offers {
-                let k = if o.source != Source::Flatpak { format!("pacman/{}", o.id) } else { o.id.clone() };
-                by_id.entry(k).or_insert(i);
+                by_id.entry(key(o.source, &o.id)).or_insert(i);
             }
         }
         // The shelves name programs as Flathub does.
-        for (id, name) in crate::picks::ALIKE {
+        let arch = crate::picks::ALIKE.iter().map(|(id, n)| (id, key(Source::Pacman, n)));
+        let nix = crate::picks::ALIKE_NIX.iter().map(|(id, n)| (id, key(Source::Nix, n)));
+        for (id, name) in arch.chain(nix) {
             if !by_id.contains_key(*id)
-                && let Some(&i) = by_id.get(&format!("pacman/{name}"))
+                && let Some(&i) = by_id.get(&name)
             {
                 by_id.insert(id.to_string(), i);
             }
@@ -400,6 +403,41 @@ pub fn arch(lang: &str) -> Vec<Pkg> {
     out
 }
 
+/// Flathub's descriptions where there is no Flatpak: names, texts and
+/// pictures for what other stores have. `fetch`: anew after a week.
+pub fn flathub_words(lang: &str, fetch: bool) -> Vec<Pkg> {
+    let Some(f) = crate::images::cache_root().map(|d| d.join("flathub.xml.gz")) else { return Vec::new() };
+    let age = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    let arch = std::env::consts::ARCH;
+    if fetch
+        && age.is_none_or(|t| t > std::time::Duration::from_secs(7 * 24 * 3600))
+        && let Some(b) = crate::images::get(&format!("https://dl.flathub.org/repo/appstream/{arch}/appstream.xml.gz"), 64 * 1024 * 1024)
+    {
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(&f));
+        let part = f.with_extension("part");
+        if std::fs::write(&part, b).is_ok() {
+            let _ = std::fs::rename(&part, &f);
+        }
+    }
+    let Ok(file) = std::fs::File::open(&f) else { return Vec::new() };
+    let mut all = parse(BufReader::with_capacity(1 << 18, flate2::read::GzDecoder::new(file)), "flathub", Path::new("/nonexistent"), lang);
+    for p in &mut all {
+        p.icon = Some(Art::Url(format!("https://dl.flathub.org/repo/appstream/{arch}/icons/128x128/{}.png", p.id)));
+    }
+    all
+}
+
+/// Without what cannot be installed here: Flatpak's offers, and the cards
+/// that have no other.
+pub fn only_words(c: Catalog) -> Catalog {
+    let all = c.all.into_iter().filter(|p| p.offers.iter().any(|o| o.source != Source::Flatpak)).map(|p| {
+        let mut p = Arc::unwrap_or_clone(p);
+        p.offers.retain(|o| o.source != Source::Flatpak);
+        p
+    });
+    Catalog::new(all.collect())
+}
+
 /// Only letters and digits, small: "OBS Studio" and "obs-studio" are alike.
 fn plain(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -424,26 +462,58 @@ fn site(url: &str) -> String {
 
 /// One card for each program: Flathub's (or another remote's) and pacman's
 /// of the same are put together. `parts`: Arch's descriptions.
-pub fn merge(mut flat: Vec<Pkg>, parts: Vec<Pkg>, infos: Vec<Info>) -> Catalog {
+pub fn merge(flat: Vec<Pkg>, parts: Vec<Pkg>, infos: Vec<Info>) -> Catalog {
     if infos.is_empty() {
         return Catalog::new(flat);
     }
+    let offers = infos
+        .into_iter()
+        .map(|i| {
+            let o = Offer { source: Source::Pacman, id: i.name.clone(), from: i.repo.clone(), version: i.version.clone(), sizes: Some((i.download.clone(), i.size.clone())) };
+            (i, o)
+        })
+        .collect();
+    join(flat, parts, offers, crate::picks::ALIKE)
+}
+
+/// The same with Nix's: they have no descriptions but Flathub's.
+pub fn merge_nix(flat: Vec<Pkg>, l: &crate::nix::List) -> Catalog {
+    let offers = l
+        .all
+        .iter()
+        .map(|e| {
+            let i = Info { name: crate::nix::last(&e.attr).into(), version: e.version.clone(), about: e.about.clone(), url: e.home.clone(), license: e.license.clone(), ..Default::default() };
+            (i, l.offer(e))
+        })
+        .collect();
+    join(flat, Vec::new(), offers, crate::picks::ALIKE_NIX)
+}
+
+/// How a card is called that Flathub has no name for.
+pub fn key(s: Source, id: &str) -> String {
+    match s {
+        Source::Flatpak => id.to_owned(),
+        Source::Nix => format!("nix/{id}"),
+        Source::Pacman | Source::Aur => format!("pacman/{id}"),
+    }
+}
+
+fn join(mut flat: Vec<Pkg>, parts: Vec<Pkg>, mut infos: Vec<(Info, Offer)>, alike: &[(&str, &str)]) -> Catalog {
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, p) in flat.iter().enumerate() {
         by_id.entry(p.id.to_lowercase()).or_insert(i);
         by_name.entry(plain(&p.name)).or_default().push(i);
     }
-    let sure: HashMap<&str, &str> = crate::picks::ALIKE.iter().map(|(id, name)| (*name, *id)).collect();
+    let sure: HashMap<&str, &str> = alike.iter().map(|(id, name)| (*name, *id)).collect();
     let mut descr: HashMap<String, Vec<Pkg>> = HashMap::new();
     for p in parts {
         descr.entry(p.offers[0].id.clone()).or_default().push(p);
     }
     // The plain ones first: "lutris-git" must not take the place of "lutris".
-    let mut infos = infos;
-    infos.sort_by_key(|i| if sure.contains_key(i.name.as_str()) { 0 } else { 1 + (stem(&i.name) != plain(&i.name)) as u8 });
+    infos.sort_by_key(|(i, o)| if sure.contains_key(o.id.as_str()) { 0 } else { 1 + (stem(&i.name) != plain(&i.name)) as u8 });
     let mut own = Vec::new();
-    for i in infos {
+    for (i, offer) in infos {
         let mut mine = descr.remove(&i.name).unwrap_or_default();
         let many = mine.len() > 1;
         // Of a package with a few programs the one it is named after.
@@ -454,10 +524,9 @@ pub fn merge(mut flat: Vec<Pkg>, parts: Vec<Pkg>, infos: Vec<Info>) -> Catalog {
         mine.sort_by_key(|p| std::cmp::Reverse(near(p)));
         let part = mine.into_iter().next();
         let clear = part.as_ref().is_some_and(|p| !many || near(p) > 0);
-        let offer = Offer { source: Source::Pacman, id: i.name.clone(), from: i.repo.clone(), version: i.version.clone(), sizes: Some((i.download.clone(), i.size.clone())) };
         let home = part.as_ref().map(|p| p.home.clone()).filter(|h| !h.is_empty()).unwrap_or(i.url.clone());
         let same = sure
-            .get(i.name.as_str())
+            .get(offer.id.as_str())
             .and_then(|id| by_id.get(&id.to_lowercase()).copied())
             .or_else(|| part.as_ref().filter(|_| clear).and_then(|p| by_id.get(&p.id.to_lowercase()).copied()))
             .or_else(|| {
@@ -470,7 +539,7 @@ pub fn merge(mut flat: Vec<Pkg>, parts: Vec<Pkg>, infos: Vec<Info>) -> Catalog {
                     (there || named).then_some(f)
                 })
             })
-            .filter(|f| flat[*f].offer(Source::Pacman).is_none());
+            .filter(|f| flat[*f].offer(offer.source).is_none());
         if let Some(f) = same {
             let p = &mut flat[f];
             p.words += &format!(" {}", i.name);
@@ -478,7 +547,7 @@ pub fn merge(mut flat: Vec<Pkg>, parts: Vec<Pkg>, infos: Vec<Info>) -> Catalog {
             continue;
         }
         own.push(match part.filter(|_| clear) {
-            Some(p) => Pkg { id: format!("pacman/{}", i.name), offers: vec![offer], words: format!("{} {}", p.words, i.name), home, ..p },
+            Some(p) => Pkg { id: key(offer.source, &offer.id), offers: vec![offer], words: format!("{} {}", p.words, i.name), home, ..p },
             None => bare(&i, offer),
         });
     }
@@ -492,14 +561,14 @@ const COMMON: &[&str] = &["calculator", "calendar", "camera", "music", "videos",
 /// A package nobody has described as a program.
 pub fn bare(i: &Info, offer: Offer) -> Pkg {
     Pkg {
-        id: format!("pacman/{}", i.name),
-        offers: vec![offer],
+        id: key(offer.source, &offer.id),
         program: false,
         name: i.name.clone(),
         summary: i.about.clone(),
         about: vec![],
         developer: String::new(),
         license: i.license.clone(),
+        offers: vec![offer],
         home: web(&i.url).unwrap_or_default(),
         icon: None,
         shots: vec![],

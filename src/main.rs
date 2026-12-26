@@ -12,6 +12,7 @@ mod images;
 mod input;
 #[allow(dead_code)]
 mod keyboard;
+mod nix;
 mod osk;
 mod pacman;
 mod picks;

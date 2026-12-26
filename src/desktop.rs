@@ -47,7 +47,9 @@ pub fn icon(name: &str) -> Option<PathBuf> {
         return None;
     }
     let sizes = ["256x256", "128x128", "scalable", "512x512", "96x96", "64x64", "48x48"];
-    let dirs = sizes.map(|s| PathBuf::from("/usr/share/icons/hicolor").join(s).join("apps"));
+    let user = PathBuf::from("/etc/profiles/per-user").join(std::env::var("USER").unwrap_or_default()).join("share");
+    let tops = [PathBuf::from("/usr/share"), PathBuf::from("/run/current-system/sw/share"), user];
+    let dirs = tops.iter().flat_map(|t| sizes.map(|s| t.join("icons/hicolor").join(s).join("apps"))).collect::<Vec<_>>();
     let all = dirs.iter().chain([&PathBuf::from("/usr/share/pixmaps")]).flat_map(|d| ["png", "svg"].map(|e| d.join(format!("{name}.{e}")))).collect::<Vec<_>>();
     all.into_iter().find(|f| f.is_file())
 }

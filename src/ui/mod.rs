@@ -368,7 +368,7 @@ impl App {
         if self.cat.is_none() || self.stores.is_none() {
             say(c.y - 40.0, t("Reading the catalogue…", "Читаю каталог…"), 22.0, DIM);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        } else if !self.stores.is_some_and(|s| s.flatpak) {
+        } else if !self.stores.is_some_and(|s| s.flatpak || s.nix) {
             say(c.y - 70.0, t("Flatpak is not installed", "Flatpak не установлен"), 28.0, TEXT);
             say(
                 c.y - 20.0,
@@ -381,10 +381,12 @@ impl App {
             );
         } else {
             say(c.y - 110.0, t("The catalogue is not here yet", "Каталога пока нет"), 28.0, TEXT);
+            let nix = t("Lavka will download the list of NixOS's programs, about 10 MB.", "Lavka скачает список программ NixOS, около 10 МБ.");
             let about = t(
                 "Lavka will connect Flathub for you alone, without a password, and download its list of programs.",
                 "Lavka подключит Flathub только для вас, без пароля, и скачает список программ.",
             );
+            let about = if self.stores.is_some_and(|s| s.flatpak) { about } else { nix };
             say(c.y - 62.0, about, 18.0, DIM);
             if self.fetching {
                 progress(&p, Rect::from_center_size(pos2(c.x, c.y + 30.0), vec2(320.0, 8.0)), None, time);
@@ -593,6 +595,8 @@ impl App {
                     Op::Install => t("Installing", "Устанавливаю"),
                     Op::Update => t("Updating", "Обновляю"),
                     Op::Remove => t("Removing", "Удаляю"),
+                    Op::Back => t("Undoing", "Возвращаю"),
+                    Op::Try => t("Getting ready", "Подготовка"),
                 };
                 let mut out = what.to_owned();
                 if let Some((a, b)) = s.part.filter(|p| p.1 > 1) {
@@ -610,6 +614,8 @@ impl App {
                 Op::Install => t("Installed", "Установлено"),
                 Op::Update | Op::System => t("Updated", "Обновлено"),
                 Op::Remove => t("Removed", "Удалено"),
+                Op::Back => t("As it was", "Возвращено"),
+                Op::Try => t("Started without installing", "Запущено без установки"),
             }
             .into(),
             State::Failed(e) => e.clone(),
@@ -795,7 +801,7 @@ impl App {
         }
         *sel = (*sel).min(lines.len() - 1);
         Self::drag(ui, area, down);
-        let height = |l: &Line| if matches!(l, Line::Apply | Line::Clear) { 70.0 } else { 84.0 };
+        let height = |l: &Line| if matches!(l, Line::Apply | Line::Clear | Line::Back) { 70.0 } else { 84.0 };
         let from: f32 = 16.0 + lines[..*sel].iter().map(height).sum::<f32>();
         down.show(from - 16.0, from + height(&lines[*sel]), area.height());
         let whole = 26.0 + lines.iter().map(height).sum::<f32>();
@@ -815,8 +821,12 @@ impl App {
                 continue;
             }
             match l {
-                Line::Apply | Line::Clear => {
-                    let s = if *l == Line::Apply { self.sum() } else { t("Clear what is done", "Убрать завершённые").to_owned() };
+                Line::Apply | Line::Clear | Line::Back => {
+                    let s = match l {
+                        Line::Apply => self.sum(),
+                        Line::Back => t("Undo the last change", "Отменить последнее изменение").to_owned(),
+                        _ => t("Clear what is done", "Убрать завершённые").to_owned(),
+                    };
                     let b = Rect::from_min_size(r.min, vec2(button_width(&p, &s), 48.0));
                     let resp = ui.interact(b, Id::new(("line", i)), Sense::click());
                     button(&p, b, &s, *l == Line::Apply, on, resp.hovered());

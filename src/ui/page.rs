@@ -21,6 +21,7 @@ fn label(d: Do, wanted: bool) -> &'static str {
         Do::Basket => t("To the basket", "В корзину"),
         Do::Stop => t("Stop", "Остановить"),
         Do::Other => t("Another source", "Другой источник"),
+        Do::Try => t("Try it", "Попробовать"),
         Do::Site => t("Web site", "Сайт"),
     }
 }
@@ -130,6 +131,10 @@ impl App {
                 "Из AUR: скрипт сборки мог написать кто угодно. Перед сборкой я покажу его вам.",
             );
             y += text(&p, pos2(x, y - 6.0), s, 16.0, ACCENT, w, 3).y + 10.0;
+        }
+        if here.is_some() && !self.ours(&o) {
+            let s = t("It is from your own configuration of the system: Lavka does not remove it.", "Она из ваших собственных настроек системы: Lavka её не убирает.");
+            y += text(&p, pos2(x, y - 6.0), s, 16.0, DIM, w, 3).y + 10.0;
         }
         // How it looks.
         let n = k.shots.len();

@@ -98,7 +98,11 @@ pub fn words(p: &Pkg) -> impl Iterator<Item = &'static str> + '_ {
 
 /// Chosen by hand for some shelf.
 pub fn known(id: &str) -> bool {
-    let own = id.strip_prefix("pacman/").and_then(|n| ALIKE.iter().find(|a| a.1 == n)).map_or(id, |a| a.0);
+    let own = id
+        .strip_prefix("pacman/")
+        .and_then(|n| ALIKE.iter().find(|a| a.1 == n))
+        .or_else(|| id.strip_prefix("nix/").and_then(|n| ALIKE_NIX.iter().find(|a| a.1 == n)))
+        .map_or(id, |a| a.0);
     SHELVES.iter().any(|s| s.ids.contains(&own))
 }
 
@@ -140,4 +144,34 @@ pub const ALIKE: &[(&str, &str)] = &[
     ("it.mijorus.gearlever", "gearlever"), ("io.github.sharkwouter.Minigalaxy", "minigalaxy"), ("org.duckstation.DuckStation", "duckstation-qt-bin"),
     ("com.steamgriddb.steam-rom-manager", "steam-rom-manager-bin"), ("io.github.unknownskl.greenlight", "greenlight-bin"),
     ("org.gnome.DejaDup", "deja-dup"), ("org.freedesktop.Piper", "piper"), ("org.kde.ark", "ark"), ("org.localsend.localsend_app", "localsend"),
+];
+
+/// And as Nix does, where it could not be told by itself.
+#[rustfmt::skip]
+pub const ALIKE_NIX: &[(&str, &str)] = &[
+    ("com.valvesoftware.Steam", "steam"), ("com.heroicgameslauncher.hgl", "heroic"), ("net.lutris.Lutris", "lutris"), ("com.usebottles.bottles", "bottles"),
+    ("org.prismlauncher.PrismLauncher", "prismlauncher"), ("com.vysp3r.ProtonPlus", "protonplus"), ("net.davidotek.pupgui2", "protonup-qt"),
+    ("com.github.Matoking.protontricks", "protontricks"), ("com.moonlight_stream.Moonlight", "moonlight-qt"), ("dev.lizardbyte.app.Sunshine", "sunshine"),
+    ("io.github.unknownskl.greenlight", "greenlight"), ("org.libretro.RetroArch", "retroarch"), ("org.DolphinEmu.dolphin-emu", "dolphin-emu"),
+    ("org.mozilla.firefox", "firefox"), ("com.google.Chrome", "google-chrome"), ("org.chromium.Chromium", "chromium"), ("com.brave.Browser", "brave"),
+    ("com.vivaldi.Vivaldi", "vivaldi"), ("io.gitlab.librewolf-community", "librewolf"), ("org.torproject.torbrowser-launcher", "tor-browser"),
+    ("org.telegram.desktop", "telegram-desktop"), ("com.discordapp.Discord", "discord"), ("dev.vencord.Vesktop", "vesktop"), ("org.signal.Signal", "signal-desktop"),
+    ("im.riot.Riot", "element-desktop"), ("com.slack.Slack", "slack"), ("us.zoom.Zoom", "zoom-us"), ("org.videolan.VLC", "vlc"), ("io.mpv.Mpv", "mpv"),
+    ("com.spotify.Client", "spotify"), ("tv.kodi.Kodi", "kodi"), ("com.obsproject.Studio", "obs-studio"), ("org.kde.kdenlive", "kdePackages.kdenlive"),
+    ("fr.handbrake.ghb", "handbrake"), ("org.nickvision.tubeconverter", "parabolic"), ("org.gimp.GIMP", "gimp"), ("org.kde.krita", "krita"),
+    ("org.blender.Blender", "blender"), ("org.libreoffice.LibreOffice", "libreoffice"), ("org.onlyoffice.desktopeditors", "onlyoffice-desktopeditors"),
+    ("com.wps.Office", "wpsoffice"), ("org.kde.okular", "kdePackages.okular"), ("com.visualstudio.code", "vscode"), ("com.vscodium.codium", "vscodium"),
+    ("dev.zed.Zed", "zed-editor"), ("com.sublimehq.SublimeText", "sublime4"), ("com.jetbrains.PyCharm-Community", "pycharm-oss"),
+    ("com.jetbrains.IntelliJ-IDEA-Community", "intellij-idea-oss"), ("io.dbeaver.DBeaverCommunity", "dbeaver-bin"), ("com.getpostman.Postman", "postman"),
+    ("com.usebruno.Bruno", "bruno"), ("com.transmissionbt.Transmission", "transmission_4-gtk"), ("com.bitwarden.desktop", "bitwarden-desktop"),
+    ("com.nextcloud.desktopclient.nextcloud", "nextcloud-client"), ("com.protonvpn.www", "proton-vpn"), ("org.localsend.localsend_app", "localsend"),
+    ("com.anydesk.Anydesk", "anydesk"), ("com.dropbox.Client", "dropbox"), ("com.rustdesk.RustDesk", "rustdesk"), ("org.kde.filelight", "kdePackages.filelight"),
+    ("org.kde.ark", "kdePackages.ark"), ("org.kde.falkon", "kdePackages.falkon"), ("org.gnome.DejaDup", "deja-dup"), ("org.virt_manager.virt-manager", "virt-manager"),
+    ("io.missioncenter.MissionCenter", "mission-center"), ("org.qbittorrent.qBittorrent", "qbittorrent"), ("org.keepassxc.KeePassXC", "keepassxc"),
+    ("io.itch.itch", "itch"), ("io.github.sharkwouter.Minigalaxy", "minigalaxy"), ("com.steamgriddb.steam-rom-manager", "steam-rom-manager"),
+    ("im.dino.Dino", "dino"), ("org.jellyfin.JellyfinDesktop", "jellyfin-desktop"), ("org.strawberrymusicplayer.strawberry", "strawberry"),
+    ("org.upscayl.Upscayl", "upscayl"), ("com.logseq.Logseq", "logseq"), ("org.gnome.Evince", "evince"), ("org.godotengine.Godot", "godot"),
+    ("io.podman_desktop.PodmanDesktop", "podman-desktop"), ("io.qt.QtCreator", "qtcreator"), ("org.gnome.Builder", "gnome-builder"),
+    ("org.remmina.Remmina", "remmina"), ("it.mijorus.gearlever", "gearlever"), ("net.nokyan.Resources", "resources"), ("org.gnome.Boxes", "gnome-boxes"),
+    ("org.gnome.baobab", "baobab"), ("org.bleachbit.BleachBit", "bleachbit"),
 ];
