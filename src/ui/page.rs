@@ -20,7 +20,7 @@ fn label(d: Do, wanted: bool) -> &'static str {
         Do::Basket if wanted => t("Out of the basket", "Из корзины"),
         Do::Basket => t("To the basket", "В корзину"),
         Do::Stop => t("Stop", "Остановить"),
-        Do::Other => t("Another source", "Другой источник"),
+        Do::From(s) => s.name(),
         Do::Try => t("Try it", "Попробовать"),
         Do::Site => t("Web site", "Сайт"),
     }
@@ -42,7 +42,7 @@ impl App {
         let tw = w - 136.0;
         let mut y = top + text(&p, pos2(tx, top - 4.0), &k.name, 32.0, TEXT, tw, 1).y;
         if !k.developer.is_empty() {
-            y += text(&p, pos2(tx, y), &k.developer, 16.0, ACCENT, tw, 1).y + 4.0;
+            y += text(&p, pos2(tx, y), &k.developer, 16.0, accent(), tw, 1).y + 4.0;
         }
         text(&p, pos2(tx, y), &k.summary, 18.0, DIM, tw, 2);
         // What to do with it.
@@ -51,12 +51,26 @@ impl App {
         *btn = (*btn).min(buttons.len().saturating_sub(1));
         let mut bx = x;
         let mut pressed = None;
+        let taken = self.offer(id).map(|o| o.source);
         for (i, b) in buttons.iter().enumerate() {
             let name = label(*b, self.wanted(id).is_some());
-            let r = Rect::from_min_size(pos2(bx, y), vec2(button_width(&p, name), 48.0));
-            bx = r.right() + 12.0;
+            let from = matches!(b, Do::From(_));
+            let r = Rect::from_min_size(pos2(bx, y), vec2(button_width(&p, name) - if from { 6.0 } else { 0.0 }, 46.0));
+            // Too narrow for all of them: they go on below.
+            let r = if r.right() > area.right() - PAD && bx > x {
+                y += 54.0;
+                Rect::from_min_size(pos2(x, y), r.size())
+            } else {
+                r
+            };
+            // The stores stand together, as one thing to choose.
+            bx = r.right() + if from && matches!(buttons.get(i + 1), Some(Do::From(_))) { 4.0 } else { 12.0 };
             let resp = ui.interact(r, Id::new(("do", id, i)), Sense::click());
-            button(&p, r, name, matches!(b, Do::Install | Do::Open | Do::Update) && i == 0, *row == 0 && *btn == i, resp.hovered());
+            button(&p, r, name, matches!(b, Do::Install | Do::Open | Do::Update) && i == 0, *row == 0 && *btn == i && self.side.is_none(), resp.hovered());
+            if matches!(b, Do::From(s) if Some(*s) == taken) {
+                p.rect_stroke(r, 10.0, egui::Stroke::new(1.5, accent()), egui::StrokeKind::Inside);
+                p.circle_filled(pos2(r.left() + 12.0, r.center().y), 3.5, accent());
+            }
             if resp.clicked() {
                 (*row, *btn) = (0, i);
                 pressed = Some(*b);
@@ -103,10 +117,6 @@ impl App {
             }
             _ => {}
         }
-        let others: Vec<&str> = k.offers.iter().map(|x| x.source).filter(|s| *s != o.source).map(Source::name).collect();
-        if !others.is_empty() {
-            facts.push((t("Also in", "Есть и в"), others.join(", ")));
-        }
         if let Some(l) = licence(&k.license) {
             facts.push((t("Licence", "Лицензия"), l));
         }
@@ -119,7 +129,7 @@ impl App {
                 break;
             }
             let r = Rect::from_min_size(pos2(fx, y), vec2(fw, 52.0));
-            p.rect_filled(r, 12.0, CARD);
+            p.rect_filled(r, 10.0, CARD);
             p.galley(r.min + vec2(14.0, 6.0), a, DIM);
             p.galley(r.min + vec2(14.0, 25.0), b, TEXT);
             fx = r.right() + 10.0;
@@ -130,7 +140,7 @@ impl App {
                 "From the AUR: a script that anybody may have written. It is shown to you before it is built.",
                 "Из AUR: скрипт сборки мог написать кто угодно. Перед сборкой я покажу его вам.",
             );
-            y += text(&p, pos2(x, y - 6.0), s, 16.0, ACCENT, w, 3).y + 10.0;
+            y += text(&p, pos2(x, y - 6.0), s, 16.0, accent(), w, 3).y + 10.0;
         }
         if here.is_some() && !self.ours(&o) {
             let s = t("It is from your own configuration of the system: Lavka does not remove it.", "Она из ваших собственных настроек системы: Lavka её не убирает.");
@@ -175,7 +185,7 @@ impl App {
                         }
                     }
                 }
-                if *row == 1 && *shot == i {
+                if *row == 1 && *shot == i && self.side.is_none() {
                     focus(&p, r, 12.0);
                 }
                 if ui.interact(r, Id::new(("shot", id, i)), Sense::click()).clicked() {

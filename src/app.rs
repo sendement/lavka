@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::catalog::{self, Art, Catalog, Offer, Pkg, Source};
+use crate::config::{self, Config};
 use crate::i18n::{self, t};
 use crate::images::Images;
 use crate::input::{Action, Input, PadKind};
@@ -120,13 +121,18 @@ pub struct Scroll {
 
 #[derive(Clone, Debug)]
 pub enum View {
+    /// `sel` None: "Update all".
+    Updates { sel: Option<usize>, down: Scroll },
+    /// What goes on and is done.
+    Work { sel: usize, down: Scroll },
+    Settings { sel: usize, down: Scroll },
     /// The shelves.
     Home { row: usize, cols: Vec<usize>, down: Scroll, side: Vec<Scroll> },
     /// Everything of a shelf.
     Shelf { n: usize, ids: Vec<String>, sel: usize, down: Scroll },
     /// `sel` None: the field.
     Search { sel: Option<usize>, down: Scroll },
-    /// `sel` None: "Update all".
+    /// `sel` None: the button over them.
     Installed { sel: Option<usize>, down: Scroll },
     Basket { sel: usize, down: Scroll },
     /// row 0: buttons, 1: screenshots, 2: the text.
@@ -144,9 +150,66 @@ impl View {
 
 pub const HOME: usize = 0;
 pub const SEARCH: usize = 1;
-#[cfg(test)]
 pub const INSTALLED: usize = 2;
 pub const BASKET: usize = 3;
+pub const UPDATES: usize = 4;
+pub const WORK: usize = 5;
+pub const SETTINGS: usize = 6;
+/// As they go in the panel. The search is not there: it is over all.
+const MAIN: [usize; 6] = [HOME, UPDATES, INSTALLED, BASKET, WORK, SETTINGS];
+
+/// A line of the panel at the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Tab(usize),
+    /// A shelf as a category.
+    Shelf(usize),
+}
+
+/// A thing to set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Set {
+    Accent,
+    Panel,
+    Scale,
+    Lang,
+    Aur,
+    Refresh,
+}
+
+impl Set {
+    pub fn title(self) -> &'static str {
+        match self {
+            Set::Accent => t("Colour", "Цвет"),
+            Set::Panel => t("Side panel", "Боковая панель"),
+            Set::Scale => t("Size of everything", "Размер интерфейса"),
+            Set::Lang => t("Language", "Язык"),
+            Set::Aur => t("Programs from the AUR", "Программы из AUR"),
+            Set::Refresh => t("List of programs", "Каталог программ"),
+        }
+    }
+
+    pub fn values(self) -> Vec<String> {
+        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        match self {
+            Set::Accent => vec![String::new(); crate::ui::draw::ACCENTS.len()],
+            Set::Panel => own(&[t("By the window", "По окну"), t("With names", "С названиями"), t("Icons", "Значки")]),
+            Set::Scale => config::SCALES.iter().map(|s| format!("{s}%")).collect(),
+            Set::Lang => own(&[t("As the system", "Как в системе"), "English", "Русский"]),
+            Set::Aur => own(&[t("Hide", "Скрыть"), t("Show", "Показывать")]),
+            Set::Refresh => own(&[t("Refresh", "Обновить")]),
+        }
+    }
+}
+
+/// Something newer: a line of that screen.
+pub struct Up {
+    pub id: Option<String>,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub source: Source,
+}
 
 /// A question before something is done.
 pub struct Ask {
@@ -176,8 +239,8 @@ pub enum Do {
     Basket,
     Stop,
     Site,
-    /// The other store it can be taken from.
-    Other,
+    /// Of a few stores: this one.
+    From(Source),
     /// Started without installing.
     Try,
 }
@@ -189,8 +252,6 @@ pub enum Line {
     Want(String),
     Job(u64),
     Clear,
-    /// NixOS: the programs as they were.
-    Back,
 }
 
 /// What is read before building.
@@ -247,7 +308,14 @@ pub struct App {
 
     pub tab: usize,
     /// Each tab's own way in: its first screen, then what was opened.
-    pub tabs: [Vec<View>; 4],
+    pub tabs: [Vec<View>; 7],
+    /// Where the search was called from.
+    came: usize,
+    /// The panel is walked: which line.
+    pub side: Option<usize>,
+    pub side_scroll: f32,
+    pub side_seen: Option<usize>,
+    pub cfg: Config,
     pub query: String,
     pub hits: Vec<String>,
     pub osk: Option<Osk>,
@@ -309,7 +377,15 @@ impl App {
                 vec![View::Search { sel: None, down: Scroll::default() }],
                 vec![View::Installed { sel: None, down: Scroll::default() }],
                 vec![View::Basket { sel: 0, down: Scroll::default() }],
+                vec![View::Updates { sel: None, down: Scroll::default() }],
+                vec![View::Work { sel: 0, down: Scroll::default() }],
+                vec![View::Settings { sel: 0, down: Scroll::default() }],
             ],
+            came: HOME,
+            side: None,
+            side_scroll: 0.0,
+            side_seen: None,
+            cfg: Config::load(),
             query: String::new(),
             hits: Vec::new(),
             osk: None,
@@ -572,7 +648,7 @@ impl App {
             }
         }
         if p.offers.len() > 1 && self.job(id).is_none() {
-            v.push(Do::Other);
+            v.extend(p.offers.iter().map(|o| Do::From(o.source)));
         }
         if !p.home.is_empty() {
             v.push(Do::Site);
@@ -586,14 +662,192 @@ impl App {
             v.push(Line::Apply);
             v.extend(self.basket.iter().map(|b| Line::Want(b.id.clone())));
         }
-        v.extend(self.jobs.iter().rev().map(|j| Line::Job(j.n)));
+        v
+    }
+
+    pub fn work_lines(&self) -> Vec<Line> {
+        // What goes on, what waits in its order, then the done, newest first.
+        let mut all: Vec<(u8, i64, u64)> = self
+            .jobs
+            .iter()
+            .map(|j| match j.state {
+                State::Going(_) => (0, j.n as i64, j.n),
+                State::Waiting => (1, j.n as i64, j.n),
+                _ => (2, -(j.n as i64), j.n),
+            })
+            .collect();
+        all.sort();
+        let mut v: Vec<Line> = all.into_iter().map(|x| Line::Job(x.2)).collect();
         if self.jobs.iter().any(|j| !j.active()) {
             v.push(Line::Clear);
         }
-        if self.before.is_some() && !self.jobs.iter().any(Job::active) {
-            v.push(Line::Back);
-        }
         v
+    }
+
+    /// NixOS, and nothing goes on: the last change can be undone.
+    pub fn can_undo(&self) -> bool {
+        self.before.is_some() && !self.jobs.iter().any(Job::active)
+    }
+
+    /// All that is newer, line by line.
+    pub fn ups(&self) -> Vec<Up> {
+        let known = |key: String| self.pkg(&key).map(|p| (p.id.clone(), p.name.clone()));
+        let pack = |n: &New, source| {
+            let k = known(catalog::key(source, &n.name));
+            Up { name: k.as_ref().map_or_else(|| n.name.clone(), |k| k.1.clone()), id: k.map(|k| k.0), from: n.from.clone(), to: n.to.clone(), source }
+        };
+        let system = if self.stores.is_some_and(|s| s.nix) { Source::Nix } else { Source::Pacman };
+        let mut v: Vec<Up> = self
+            .updates
+            .iter()
+            .map(|u| {
+                let p = self.pkg(u);
+                let from = self.installed.get(&Source::Flatpak).and_then(|m| m.get(u)).map(|i| i.version.clone()).unwrap_or_default();
+                let to = p.as_ref().and_then(|p| p.offer(Source::Flatpak)).map(|o| o.version.clone()).unwrap_or_default();
+                // The same number: only what it is built of is newer.
+                let to = if to == from || to.is_empty() { t("a newer build", "новая сборка").into() } else { to };
+                Up { name: p.as_ref().map_or_else(|| u.clone(), |p| p.name.clone()), id: p.map(|p| p.id.clone()), from, to, source: Source::Flatpak }
+            })
+            .collect();
+        v.extend(self.aur_news.iter().map(|n| pack(n, Source::Aur)));
+        // Programs before what only belongs to the system.
+        let mut rest: Vec<Up> = self.news.iter().map(|n| pack(n, system)).collect();
+        rest.sort_by_key(|u| !u.id.as_ref().and_then(|i| self.pkg(i)).is_some_and(|p| p.program));
+        v.extend(rest);
+        v
+    }
+
+    // ---------------------------------------------------------- the panel
+
+    pub fn side_items(&self) -> Vec<Side> {
+        let mut v: Vec<Side> = MAIN[..5].iter().map(|n| Side::Tab(*n)).collect();
+        v.extend(self.shelves.iter().enumerate().filter(|s| !s.1.is_empty()).map(|s| Side::Shelf(s.0)));
+        v.push(Side::Tab(SETTINGS));
+        v
+    }
+
+    pub fn side_now(&self) -> Side {
+        match self.tabs[HOME].get(1) {
+            Some(View::Shelf { n, .. }) if self.tab == HOME => Side::Shelf(*n),
+            _ => Side::Tab(self.tab),
+        }
+    }
+
+    pub fn go_side(&mut self, it: Side) {
+        self.side = None;
+        match it {
+            Side::Tab(n) => {
+                // Once more on the same: to its beginning.
+                if self.tab == n {
+                    self.tabs[n].truncate(1);
+                }
+                self.to_tab(n);
+            }
+            Side::Shelf(n) => {
+                self.to_tab(HOME);
+                self.tabs[HOME].truncate(1);
+                self.open_shelf(n);
+            }
+        }
+    }
+
+    fn enter_side(&mut self) {
+        let now = self.side_now();
+        self.osk = None;
+        self.side = Some(self.side_items().iter().position(|i| *i == now).unwrap_or(0));
+    }
+
+    fn walk_side(&mut self, at: usize, a: Action) {
+        let items = self.side_items();
+        let last = items.len() - 1;
+        match a {
+            Action::Up => self.side = Some(at.saturating_sub(1)),
+            Action::Down => self.side = Some((at + 1).min(last)),
+            Action::Home | Action::LeftTrigger => self.side = Some(0),
+            Action::End | Action::RightTrigger => self.side = Some(last),
+            Action::Accept | Action::Right => {
+                let it = items[at.min(last)];
+                if it == self.side_now() && a == Action::Right { self.side = None } else { self.go_side(it) }
+            }
+            Action::Back => {
+                self.side = None;
+                if self.tab != HOME {
+                    self.to_tab(HOME);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing more at the left: the panel is next.
+    fn at_left(&self) -> bool {
+        let first = |sel: &Option<usize>| sel.is_none_or(|s| s % self.columns.max(1) == 0);
+        match self.view() {
+            View::Home { row, cols, .. } => cols.get(*row).is_none_or(|c| *c == 0),
+            View::Shelf { sel, .. } => sel % self.columns.max(1) == 0,
+            View::Search { sel, .. } | View::Installed { sel, .. } => first(sel),
+            View::Updates { .. } | View::Basket { .. } | View::Work { .. } => true,
+            View::Page { row, btn, shot, .. } => match row {
+                0 => *btn == 0,
+                1 => *shot == 0,
+                _ => true,
+            },
+            View::Review { yes, .. } => !yes,
+            View::Settings { .. } | View::Shot { .. } => false,
+        }
+    }
+
+    // ------------------------------------------------------- the settings
+
+    pub fn sets(&self) -> Vec<(Set, usize)> {
+        let c = &self.cfg;
+        let mut v = vec![
+            (Set::Accent, c.accent),
+            (Set::Panel, c.side as usize),
+            (Set::Scale, config::SCALES.iter().position(|s| *s == c.scale).unwrap_or(2)),
+            (Set::Lang, c.lang as usize),
+        ];
+        if self.stores.is_some_and(|s| s.pacman) {
+            v.push((Set::Aur, c.aur as usize));
+        }
+        v.push((Set::Refresh, 0));
+        v
+    }
+
+    pub fn set_to(&mut self, s: Set, n: usize) {
+        let was = self.cfg.clone();
+        match s {
+            Set::Accent => self.cfg.accent = n,
+            Set::Panel => self.cfg.side = n as u8,
+            Set::Scale => self.cfg.scale = config::SCALES[n.min(config::SCALES.len() - 1)],
+            Set::Lang => self.cfg.lang = n as u8,
+            Set::Aur => self.cfg.aur = n == 1,
+            Set::Refresh => {
+                self.say(t("Refreshing the list…", "Обновляю каталог…"));
+                self.fetch();
+                return self.check_updates();
+            }
+        }
+        if self.cfg == was {
+            return;
+        }
+        self.cfg.apply();
+        self.cfg.save();
+        let Some(stores) = self.stores else { return };
+        if s == Set::Lang || s == Set::Aur && !self.cfg.aur {
+            if !self.cfg.aur {
+                self.aur = None;
+                self.aur_news.clear();
+            }
+            self.bg(move |say| tell_catalogue(stores, false, say));
+            for (on, s) in [(stores.pacman, Source::Pacman), (stores.nix, Source::Nix), (stores.flatpak, Source::Flatpak)] {
+                if on {
+                    self.read_installed(s);
+                }
+            }
+        } else if s == Set::Aur {
+            self.read_aur();
+        }
     }
 
     pub fn view(&self) -> &View {
@@ -642,7 +896,9 @@ impl App {
                 }
                 if s.pacman {
                     self.read_installed(Source::Pacman);
-                    self.read_aur();
+                    if self.cfg.aur {
+                        self.read_aur();
+                    }
                 }
                 if s.nix {
                     self.read_installed(Source::Nix);
@@ -704,6 +960,8 @@ impl App {
                 }
             }
             Msg::Plan(n, r) => self.planned(n, r),
+            // Turned off while it was read.
+            Msg::Aur(_) if !self.cfg.aur => {}
             Msg::Aur(l) => {
                 self.aur = Some(Arc::new(l));
                 if let Some(c) = &self.cat {
@@ -989,7 +1247,12 @@ impl App {
 
     fn apply(&mut self) {
         let all = self.basket.clone();
-        if all.iter().any(|b| b.op == Op::Remove) { self.ask_removal(all) } else { self.go(all) }
+        if all.iter().any(|b| b.op == Op::Remove) {
+            self.ask_removal(all)
+        } else {
+            self.go(all);
+            self.see_work();
+        }
     }
 
     /// Asks about what goes, and with pacman first finds out what goes along.
@@ -1091,7 +1354,7 @@ impl App {
     }
 
     /// NixOS: the programs as before the last change.
-    fn ask_back(&mut self) {
+    pub fn ask_back(&mut self) {
         let Some((come, gone)) = self.before.clone() else { return };
         let list = |v: &[String]| v.iter().map(|a| self.name(&self.pkg(&catalog::key(Source::Nix, a)).map_or_else(|| a.clone(), |p| p.id.clone()))).collect::<Vec<_>>().join(", ");
         let mut text = Vec::new();
@@ -1121,14 +1384,13 @@ impl App {
                 self.say(format!("{} {}…", t("Starting", "Запускаю"), self.name(id)));
             }
             Do::Remove => self.ask_removal(self.want(id, Op::Remove).into_iter().collect()),
-            Do::Other => {
-                if let (Some(p), Some(o)) = (self.pkg(id), self.offer(id)) {
-                    let at = p.offers.iter().position(|x| x.source == o.source).unwrap_or(0);
-                    self.picked.insert(id.into(), p.offers[(at + 1) % p.offers.len()].source);
+            Do::From(s) => {
+                if self.offer(id).is_some_and(|o| o.source != s) {
+                    self.picked.insert(id.into(), s);
                     // What was marked was of the other store.
                     self.basket.retain(|b| b.id != id);
                     self.ask_sizes(id);
-                    let at = self.buttons(id).iter().position(|b| *b == Do::Other).unwrap_or(0);
+                    let at = self.buttons(id).iter().position(|b| *b == what).unwrap_or(0);
                     if let View::Page { btn, .. } = self.view_mut() {
                         *btn = at;
                     }
@@ -1186,14 +1448,19 @@ impl App {
 
     pub fn to_tab(&mut self, n: usize) {
         self.osk = None;
+        self.side = None;
         self.tab = n;
-        if n == SEARCH && self.by_pad && self.query.is_empty() && self.tabs[SEARCH].len() == 1 {
-            self.type_query();
-        }
     }
 
     /// The field, and with a gamepad the keyboard on the screen.
     pub fn type_query(&mut self) {
+        if self.tab != SEARCH {
+            self.came = self.tab;
+            // The last one is not seen from elsewhere: a new one begins.
+            self.query.clear();
+            self.find();
+        }
+        self.side = None;
         self.tab = SEARCH;
         self.tabs[SEARCH].truncate(1);
         if let View::Search { sel, .. } = self.view_mut() {
@@ -1257,12 +1524,21 @@ impl App {
             return;
         }
         match a {
-            Action::PrevTab => return self.to_tab((self.tab + 3) % 4),
-            Action::NextTab => return self.to_tab((self.tab + 1) % 4),
+            Action::PrevTab | Action::NextTab => {
+                let at = MAIN.iter().position(|n| *n == self.tab).unwrap_or(0);
+                return self.to_tab(MAIN[(at + if a == Action::NextTab { 1 } else { MAIN.len() - 1 }) % MAIN.len()]);
+            }
             Action::Actions => return self.type_query(),
             Action::Menu => return self.to_tab(BASKET),
             Action::View if matches!(self.view(), View::Search { .. } | View::Installed { .. }) => return self.toggle_all(),
+            _ => {}
+        }
+        if let Some(at) = self.side {
+            return self.walk_side(at, a);
+        }
+        match a {
             Action::Back => return self.back(),
+            Action::Left if self.at_left() => return self.enter_side(),
             _ => {}
         }
         self.walk(a);
@@ -1281,6 +1557,17 @@ impl App {
                 return self.fetch();
             }
             self.go(q.then);
+            if self.tab == BASKET || self.tab == UPDATES {
+                self.see_work();
+            }
+        }
+    }
+
+    /// What was just begun, unless something is to be read or told first.
+    fn see_work(&mut self) {
+        if self.ask.is_none() && self.reading.is_none() && self.jobs.iter().any(Job::active) {
+            self.to_tab(WORK);
+            self.tabs[WORK] = vec![View::Work { sel: 0, down: Scroll::default() }];
         }
     }
 
@@ -1289,11 +1576,12 @@ impl App {
             if let Some(View::Review { .. }) = self.tabs[self.tab].pop() {
                 self.reading = None;
             }
-        } else if self.tab == SEARCH && !self.query.is_empty() {
+        } else if self.tab == SEARCH {
             self.query.clear();
             self.find();
+            self.to_tab(self.came);
         } else {
-            self.tab = HOME;
+            self.enter_side();
         }
     }
 
@@ -1304,8 +1592,13 @@ impl App {
             View::Shelf { ids, sel, .. } => ids.get(*sel).cloned(),
             View::Search { sel, .. } => self.hits.get((*sel)?).cloned(),
             View::Installed { sel, .. } => self.installed_ids().get((*sel)?).cloned(),
+            View::Updates { sel, .. } => self.ups().into_iter().nth((*sel)?)?.id,
+            View::Settings { .. } => None,
             View::Basket { sel, .. } => match self.lines().get(*sel)? {
                 Line::Want(id) => Some(id.clone()),
+                _ => None,
+            },
+            View::Work { sel, .. } => match self.work_lines().get(*sel)? {
                 Line::Job(n) => self.jobs.iter().find(|j| j.n == *n).map(|j| j.id.clone()),
                 _ => None,
             },
@@ -1319,7 +1612,10 @@ impl App {
         let cols = self.columns.max(1);
         // Screens that need to know something else first.
         let lens: Vec<usize> = self.shelves.iter().map(Vec::len).collect();
-        let (hits, own, lines) = (self.hits.len(), self.own.len(), self.lines());
+        let (hits, own, lines) = (self.hits.len(), self.own.len(), if self.tab == WORK { self.work_lines() } else { self.lines() });
+        let ups = if self.tab == UPDATES { self.ups().len() } else { 0 };
+        let sets = self.sets();
+        let undo = self.can_undo();
         let below = self.below;
         let (buttons, shots) = match self.view() {
             View::Page { id, .. } | View::Shot { id, .. } => (self.buttons(id), self.pkg(id).map_or(0, |p| p.shots.len())),
@@ -1365,14 +1661,37 @@ impl App {
             }
             View::Installed { sel, down } => {
                 match (*sel, a) {
-                    (None, Action::Accept) => return self.ask_updates(),
+                    (None, Action::Accept) if undo => return self.ask_back(),
                     (None, Action::Down) if own > 0 => *sel = Some(0),
                     (None, _) => {}
                     (Some(s), _) => *sel = grid(a, s, own, cols),
                 }
                 down.follow = true;
             }
-            View::Basket { sel, down } => {
+            View::Updates { sel, down } => {
+                match (*sel, a) {
+                    (None, Action::Accept) => return self.ask_updates(),
+                    (None, Action::Down) if ups > 0 => *sel = Some(0),
+                    (None, _) => {}
+                    (Some(s), _) => *sel = grid(a, s, ups, 1),
+                }
+                down.follow = true;
+            }
+            View::Settings { sel, down } => {
+                *sel = grid(a, *sel, sets.len(), 1).unwrap_or(0);
+                down.follow = true;
+                let (s, at) = sets[*sel];
+                let n = s.values().len();
+                match a {
+                    Action::Accept => self.set_to(s, (at + 1) % n),
+                    Action::Right if at + 1 < n => self.set_to(s, at + 1),
+                    Action::Left if at > 0 => self.set_to(s, at - 1),
+                    Action::Left => self.enter_side(),
+                    _ => {}
+                }
+                return;
+            }
+            View::Basket { sel, down } | View::Work { sel, down } => {
                 let last = lines.len().saturating_sub(1);
                 match a {
                     Action::Up => *sel = sel.saturating_sub(1),
@@ -1385,7 +1704,6 @@ impl App {
                 match (line, a) {
                     (Some(Line::Apply), Action::Accept) => return self.apply(),
                     (Some(Line::Clear), Action::Accept) => return self.jobs.retain(Job::active),
-                    (Some(Line::Back), Action::Accept) => return self.ask_back(),
                     (Some(Line::Job(_)), Action::Select) => {
                         if let Some(id) = chosen {
                             self.halt(&id);

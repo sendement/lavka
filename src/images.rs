@@ -115,7 +115,7 @@ fn load(key: &Key) -> Option<ColorImage> {
         Art::Url(u) => fetch(u)?,
     };
     if matches!(&key.0, Art::File(f) if f.extension().is_some_and(|e| e == "svg")) {
-        return vector(&bytes, key.1);
+        return svg(&bytes, key.1);
     }
     if matches!(&key.0, Art::File(f) if f.extension().is_some_and(|e| e == "jxl")) {
         return jxl(&bytes);
@@ -125,7 +125,7 @@ fn load(key: &Key) -> Option<ColorImage> {
     Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
 }
 
-fn vector(bytes: &[u8], px: u32) -> Option<ColorImage> {
+pub fn svg(bytes: &[u8], px: u32) -> Option<ColorImage> {
     use resvg::{tiny_skia, usvg};
     let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
     let k = px as f32 / tree.size().width().max(tree.size().height());

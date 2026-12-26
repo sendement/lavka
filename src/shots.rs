@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use egui_kittest::Harness;
 
-use crate::app::{App, BASKET, HOME, INSTALLED, Line, SEARCH, State, View};
+use crate::app::{App, BASKET, HOME, INSTALLED, Line, SEARCH, SETTINGS, Side, State, UPDATES, View, WORK};
 use crate::input::Action::{self, *};
 
 type H = Harness<'static, App>;
@@ -102,7 +102,8 @@ fn walk() {
     press(&mut h, &[Menu]);
     assert!(h.state().osk.is_none());
     assert_eq!(h.state().chosen().as_deref(), Some("org.videolan.VLC"));
-    press(&mut h, &[Back, Back]);
+    press(&mut h, &[Back]);
+    assert_eq!((h.state().tab, h.state().query.as_str()), (HOME, ""), "back to where it was called");
     // By a real keyboard, from any screen.
     h.state_mut().text("браузер");
     assert_eq!(h.state().tab, SEARCH);
@@ -116,14 +117,42 @@ fn walk() {
     assert!(h.state().installed_ids().len() >= few);
     snap(&mut h, "09-packages");
     press(&mut h, &[View]);
+    // The panel, by the buttons: from the left edge into it, to a category.
+    h.state_mut().to_tab(HOME);
+    h.state_mut().tabs[HOME].truncate(1);
+    press(&mut h, &[Left; 30]);
+    assert_eq!(h.state().side, Some(0));
+    press(&mut h, &[Down; 7]);
+    snap(&mut h, "18-panel");
+    let it = h.state().side_items()[7];
+    press(&mut h, &[Accept]);
+    assert!(matches!(it, Side::Shelf(2)) && h.state().side_now() == it && h.state().side.is_none());
+    snap(&mut h, "19-category");
+    press(&mut h, &[Back, Back]);
+    assert!(h.state().side.is_some());
+    press(&mut h, &[Right]);
+    // Settings: a colour there and back, never leaving by itself.
+    h.state_mut().to_tab(SETTINGS);
+    press(&mut h, &[Right, Down, Down]);
+    assert_eq!(h.state().cfg.accent, 1);
+    snap(&mut h, "19-settings");
+    press(&mut h, &[Up, Up, Left]);
+    assert_eq!((h.state().cfg.accent, h.state().side), (0, None));
+    press(&mut h, &[Left]);
+    assert!(h.state().side.is_some());
     // Updating everything is asked about first.
+    h.state_mut().to_tab(UPDATES);
+    settle(&mut h, 5);
     if !h.state().news.is_empty() {
+        assert!(h.state().ups().len() >= h.state().news.len());
+        snap(&mut h, "09-updates");
         press(&mut h, &[Accept]);
         assert!(h.state().ask.is_some() && h.state().jobs.is_empty());
         snap(&mut h, "09-update");
         press(&mut h, &[Back]);
     }
     // The basket is done.
+    h.state_mut().to_tab(HOME);
     press(&mut h, &[Menu]);
     assert_eq!((h.state().tab, h.state().lines()[0].clone()), (BASKET, Line::Apply));
     snap(&mut h, "10-basket");
@@ -132,7 +161,7 @@ fn walk() {
     if let Some(d) = std::env::var_os("LAVKA_SHOTS").map(PathBuf::from) {
         h.render().unwrap().save(d.join("11-going.png")).unwrap();
     }
-    assert!(h.state().basket.is_empty() && h.state().jobs.len() == 2);
+    assert!(h.state().basket.is_empty() && h.state().jobs.len() == 2 && h.state().tab == WORK);
     for _ in 0..200 {
         settle(&mut h, 1);
         if h.state().jobs.iter().all(|j| j.state == State::Done) {
@@ -158,9 +187,8 @@ fn walk() {
         let a = h.state_mut();
         a.osk = None;
         a.open("pacman/visual-studio-code-bin");
-        while a.offer("pacman/visual-studio-code-bin").unwrap().source != crate::catalog::Source::Aur {
-            a.press("pacman/visual-studio-code-bin", crate::app::Do::Other);
-        }
+        a.press("pacman/visual-studio-code-bin", crate::app::Do::From(crate::catalog::Source::Aur));
+        assert_eq!(a.offer("pacman/visual-studio-code-bin").unwrap().source, crate::catalog::Source::Aur);
         snap(&mut h, "15-aur-page");
         let before = h.state().jobs.len();
         h.state_mut().press("pacman/visual-studio-code-bin", crate::app::Do::Install);
@@ -440,10 +468,8 @@ fn real_nix() {
         wait(&mut a, "gone", &|a| !a.is_here(&ids[0]));
     }
     if on("back") {
-        a.to_tab(BASKET);
-        let at = a.lines().iter().position(|l| *l == crate::app::Line::Back).expect("the step back");
-        (0..at).for_each(|_| a.handle(Down));
-        a.handle(Accept);
+        assert!(a.can_undo());
+        a.ask_back();
         println!("{}", a.ask.as_ref().unwrap().text);
         a.handle(Right);
         a.handle(Accept);
@@ -515,6 +541,7 @@ fn nix_look() {
     h.state_mut().to_tab(crate::app::INSTALLED);
     settle(&mut h, 30);
     snap(&mut h, "33-nix-installed");
+    h.state_mut().to_tab(UPDATES);
     press(&mut h, &[Accept]);
     snap(&mut h, "34-nix-update");
     press(&mut h, &[Back]);
@@ -522,8 +549,9 @@ fn nix_look() {
     settle(&mut h, 5);
     snap(&mut h, "35-nix-join");
     press(&mut h, &[Accept]);
-    h.state_mut().to_tab(BASKET);
+    h.state_mut().to_tab(INSTALLED);
     settle(&mut h, 10);
-    press(&mut h, &[Accept]);
+    press(&mut h, &[Up, Up, Accept]);
+    assert!(h.state().ask.is_some());
     snap(&mut h, "36-nix-back");
 }

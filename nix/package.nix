@@ -4,7 +4,7 @@ rustPlatform.buildRustPackage {
   version = (lib.importTOML ../Cargo.toml).package.version;
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../src ../packaging ];
+    fileset = lib.fileset.unions [ ../Cargo.toml ../Cargo.lock ../src ../assets ../packaging ];
   };
   cargoLock.lockFile = ../Cargo.lock;
   nativeBuildInputs = [ pkg-config patchelf makeWrapper ];

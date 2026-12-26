@@ -55,10 +55,10 @@ fn rows(r: &Review, wide: usize) -> Vec<Row> {
             v.push(Row::Fact(t("Nobody looks after this script now", "За этим скриптом сейчас никто не следит").into(), BAD));
         }
         if b.old {
-            v.push(Row::Fact(t("Marked as out of date", "Помечен как устаревший").into(), ACCENT));
+            v.push(Row::Fact(t("Marked as out of date", "Помечен как устаревший").into(), accent()));
         }
         if b.votes < 5 {
-            v.push(Row::Fact(format!("{}: {}", t("Few have voted for it", "За него мало кто голосовал"), b.votes), ACCENT));
+            v.push(Row::Fact(format!("{}: {}", t("Few have voted for it", "За него мало кто голосовал"), b.votes), accent()));
         }
         if let Some(d) = &b.diff {
             if d.trim().is_empty() {
@@ -137,14 +137,14 @@ impl App {
             ui.ctx().request_repaint();
         }
         let q = p.with_clip_rect(body);
-        q.rect_filled(body, 0.0, Color32::from_rgb(11, 13, 18));
+        q.rect_filled(body, 0.0, Color32::from_rgb(10, 10, 11));
         let mut y = body.top() + 8.0 - down.at;
         for r in &rows {
             let h = tall(r);
             if y + h > body.top() && y < body.bottom() {
                 match r {
                     Row::Base(s) => {
-                        line(&q, pos2(left, y + 24.0), s, 21.0, ACCENT, w);
+                        line(&q, pos2(left, y + 24.0), s, 21.0, accent(), w);
                     }
                     Row::Fact(s, c) => {
                         line(&q, pos2(left, y + LINE / 2.0), s, 15.0, *c, w);

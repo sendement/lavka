@@ -3,6 +3,7 @@
 mod app;
 mod aur;
 mod catalog;
+mod config;
 mod desktop;
 mod flatpak;
 mod fonts;
@@ -23,7 +24,7 @@ mod ui;
 mod work;
 
 fn main() -> eframe::Result {
-    i18n::detect();
+    config::Config::load().apply();
     osk::choose_layouts();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

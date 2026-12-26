@@ -5,16 +5,55 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
 
-pub const BACK: Color32 = Color32::from_rgb(15, 17, 24);
-pub const BAR: Color32 = Color32::from_rgb(21, 24, 33);
-pub const CARD: Color32 = Color32::from_rgb(29, 33, 45);
-pub const CARD_ON: Color32 = Color32::from_rgb(43, 48, 65);
-pub const ACCENT: Color32 = Color32::from_rgb(255, 158, 64);
-pub const ACCENT2: Color32 = Color32::from_rgb(240, 98, 96);
+pub const BACK: Color32 = Color32::from_rgb(19, 19, 21);
+/// Where the content lies, and windows over it.
+pub const BAR: Color32 = Color32::from_rgb(28, 28, 31);
+pub const CARD: Color32 = Color32::from_rgb(38, 38, 42);
+pub const CARD_ON: Color32 = Color32::from_rgb(52, 52, 58);
+
+/// Two of each, for what goes from one to the other (orange is Lavka's own,
+/// the rest as in Lenta).
+pub const ACCENTS: [(Color32, Color32); 6] = [
+    (Color32::from_rgb(255, 146, 50), Color32::from_rgb(236, 92, 74)),
+    (Color32::from_rgb(26, 159, 255), Color32::from_rgb(26, 88, 214)),
+    (Color32::from_rgb(61, 224, 176), Color32::from_rgb(18, 132, 140)),
+    (Color32::from_rgb(176, 92, 255), Color32::from_rgb(96, 70, 224)),
+    (Color32::from_rgb(255, 95, 143), Color32::from_rgb(190, 50, 120)),
+    (Color32::from_rgb(150, 160, 178), Color32::from_rgb(96, 106, 126)),
+];
+
+static CHOSEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_accent(n: usize) {
+    CHOSEN.store(n.min(ACCENTS.len() - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn accent() -> Color32 {
+    ACCENTS[CHOSEN.load(std::sync::atomic::Ordering::Relaxed)].0
+}
+
+pub fn accent2() -> Color32 {
+    ACCENTS[CHOSEN.load(std::sync::atomic::Ordering::Relaxed)].1
+}
+
+/// The accent for words and small pictures on the dark.
+pub fn bright() -> Color32 {
+    mix(accent(), Color32::WHITE, 0.18)
+}
+
+/// A colour with a share of the accent in it.
+pub fn tint(c: Color32, share: f32) -> Color32 {
+    mix(c, mix(accent(), accent2(), 0.35), share * 0.85)
+}
+
+pub fn card_fill(on: bool, hover: bool) -> Color32 {
+    if on { tint(CARD, 0.24) } else if hover { CARD_ON } else { CARD }
+}
+
 pub const GOOD: Color32 = Color32::from_rgb(92, 205, 138);
 pub const BAD: Color32 = Color32::from_rgb(255, 118, 118);
-pub const TEXT: Color32 = Color32::from_rgb(236, 239, 246);
-pub const DIM: Color32 = Color32::from_rgb(156, 164, 184);
+pub const TEXT: Color32 = Color32::from_rgb(236, 236, 239);
+pub const DIM: Color32 = Color32::from_rgb(163, 163, 171);
 
 /// Laid out within `w`, at most so many lines, "…" where it was cut.
 pub fn lay(p: &Painter, s: &str, size: f32, color: Color32, w: f32, rows: usize) -> Arc<Galley> {
@@ -78,7 +117,7 @@ pub fn gradient(p: &Painter, r: Rect, round: f32, a: Color32, b: Color32) {
 }
 
 pub fn focus(p: &Painter, r: Rect, round: f32) {
-    p.rect_stroke(r.expand(3.0), round + 3.0, Stroke::new(2.5, ACCENT), StrokeKind::Middle);
+    p.rect_stroke(r, round, Stroke::new(2.0, bright()), StrokeKind::Inside);
 }
 
 /// How wide a button with this text is.
@@ -89,14 +128,17 @@ pub fn button_width(p: &Painter, s: &str) -> f32 {
 /// `strong`: the one to press most likely.
 pub fn button(p: &Painter, r: Rect, s: &str, strong: bool, on: bool, hover: bool) {
     if strong {
-        gradient(p, r, 12.0, ACCENT, ACCENT2);
+        gradient(p, r, 10.0, accent(), accent2());
     } else {
-        p.rect_filled(r, 12.0, if hover || on { CARD_ON } else { CARD });
+        p.rect_filled(r, 10.0, card_fill(on, hover));
     }
     let g = lay(p, s, 17.0, if strong { Color32::WHITE } else { TEXT }, r.width() - 16.0, 1);
     p.galley(r.center() - g.size() / 2.0, g, TEXT);
-    if on {
-        focus(p, r, 12.0);
+    if on && strong {
+        // Its own colour would not be seen on it.
+        p.rect_stroke(r, 10.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Inside);
+    } else if on {
+        focus(p, r, 10.0);
     }
 }
 
@@ -111,7 +153,7 @@ pub fn progress(p: &Painter, r: Rect, part: Option<f32>, time: f64) {
             Rect::from_min_size(pos2(r.left() + x * (r.width() - w), r.top()), vec2(w, r.height()))
         }
     };
-    gradient(p, bar, r.height() / 2.0, ACCENT, ACCENT2);
+    gradient(p, bar, r.height() / 2.0, accent(), accent2());
 }
 
 /// Where a program has no icon: its first letter on a colour of its own.
