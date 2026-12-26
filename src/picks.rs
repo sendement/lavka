@@ -1,0 +1,102 @@
+//! Shelves of the first page: what people look for first, chosen by hand,
+//! and by which of the store's categories the rest of a shelf is found.
+
+use crate::catalog::{Catalog, Pkg};
+use crate::i18n::t;
+
+pub struct Shelf {
+    pub en: &'static str,
+    pub ru: &'static str,
+    pub ids: &'static [&'static str],
+    cats: &'static [&'static str],
+    /// Not those with one of these.
+    but: &'static [&'static str],
+}
+
+impl Shelf {
+    pub fn title(&self) -> &'static str {
+        t(self.en, self.ru)
+    }
+
+    fn has(&self, p: &Pkg) -> bool {
+        let of = |list: &[&str]| p.cats.iter().any(|c| list.contains(&c.as_str()));
+        of(self.cats) && !of(self.but)
+    }
+
+    /// The chosen ones that are in the catalogue.
+    pub fn chosen(&self, c: &Catalog) -> Vec<String> {
+        self.ids.iter().filter(|i| c.get(i).is_some()).map(|i| i.to_string()).collect()
+    }
+
+    /// All of the shelf: the chosen ones, then the rest by name.
+    pub fn members(&self, c: &Catalog) -> Vec<String> {
+        let mut out = self.chosen(c);
+        let mut rest: Vec<_> = c.all.iter().filter(|p| self.has(p) && !self.ids.contains(&p.id.as_str())).collect();
+        rest.sort_by_cached_key(|p| p.name.to_lowercase());
+        out.extend(rest.iter().map(|p| p.id.clone()));
+        out
+    }
+}
+
+#[rustfmt::skip]
+pub const SHELVES: &[Shelf] = &[
+    Shelf { en: "Games and launchers", ru: "Игры и лаунчеры", cats: &["Game"], but: &["Emulator"], ids: &[
+        "com.valvesoftware.Steam", "com.heroicgameslauncher.hgl", "net.lutris.Lutris", "com.usebottles.bottles", "org.prismlauncher.PrismLauncher",
+        "com.vysp3r.ProtonPlus", "net.davidotek.pupgui2", "com.github.Matoking.protontricks", "com.moonlight_stream.Moonlight", "dev.lizardbyte.app.Sunshine",
+        "io.github.unknownskl.greenlight", "io.itch.itch", "io.github.sharkwouter.Minigalaxy", "com.steamgriddb.steam-rom-manager" ] },
+    Shelf { en: "Emulators", ru: "Эмуляторы", cats: &["Emulator"], but: &[], ids: &[
+        "net.retrodeck.retrodeck", "org.libretro.RetroArch", "org.DolphinEmu.dolphin-emu", "net.pcsx2.PCSX2", "org.ppsspp.PPSSPP", "net.rpcs3.RPCS3",
+        "org.duckstation.DuckStation", "info.cemu.Cemu" ] },
+    Shelf { en: "Browsers", ru: "Браузеры", cats: &["WebBrowser"], but: &[], ids: &[
+        "org.mozilla.firefox", "com.google.Chrome", "org.chromium.Chromium", "com.brave.Browser", "com.vivaldi.Vivaldi", "app.zen_browser.zen",
+        "io.gitlab.librewolf-community", "com.opera.Opera", "org.torproject.torbrowser-launcher", "org.kde.falkon" ] },
+    Shelf { en: "Talking and mail", ru: "Общение и почта", cats: &["InstantMessaging", "Chat", "Email", "VideoConference"], but: &[], ids: &[
+        "org.telegram.desktop", "com.discordapp.Discord", "dev.vencord.Vesktop", "org.signal.Signal", "com.rtosta.zapzap", "com.viber.Viber",
+        "im.riot.Riot", "org.mozilla.thunderbird", "com.slack.Slack", "us.zoom.Zoom", "org.ferdium.Ferdium", "im.dino.Dino" ] },
+    Shelf { en: "Films, music, recording", ru: "Кино, музыка, запись", cats: &["AudioVideo", "Audio", "Video"], but: &[], ids: &[
+        "org.videolan.VLC", "io.mpv.Mpv", "com.spotify.Client", "tv.kodi.Kodi", "com.stremio.Stremio", "org.jellyfin.JellyfinDesktop", "io.freetubeapp.FreeTube",
+        "com.obsproject.Studio", "org.kde.kdenlive", "org.shotcut.Shotcut", "org.audacityteam.Audacity", "fr.handbrake.ghb", "org.nickvision.tubeconverter",
+        "org.strawberrymusicplayer.strawberry", "com.github.wwmm.easyeffects", "org.ardour.Ardour" ] },
+    Shelf { en: "Drawing and photos", ru: "Рисование и фото", cats: &["Graphics"], but: &["Viewer"], ids: &[
+        "org.gimp.GIMP", "org.kde.krita", "org.inkscape.Inkscape", "org.blender.Blender", "com.github.PintaProject.Pinta", "org.darktable.Darktable",
+        "com.rawtherapee.RawTherapee", "org.kde.digikam", "org.upscayl.Upscayl", "org.freecad.FreeCAD", "org.flameshot.Flameshot" ] },
+    Shelf { en: "Office and notes", ru: "Документы и заметки", cats: &["Office"], but: &["Finance"], ids: &[
+        "org.libreoffice.LibreOffice", "org.onlyoffice.desktopeditors", "com.wps.Office", "md.obsidian.Obsidian", "com.logseq.Logseq", "net.cozic.joplin_desktop",
+        "org.kde.okular", "org.gnome.Evince", "com.calibre_ebook.calibre", "com.github.johnfactotum.Foliate", "net.ankiweb.Anki", "org.zotero.Zotero" ] },
+    Shelf { en: "Development", ru: "Разработка", cats: &["Development"], but: &[], ids: &[
+        "com.visualstudio.code", "com.vscodium.codium", "dev.zed.Zed", "com.sublimehq.SublimeText", "com.jetbrains.PyCharm-Community", "com.jetbrains.IntelliJ-IDEA-Community",
+        "com.google.AndroidStudio", "org.godotengine.Godot", "io.dbeaver.DBeaverCommunity", "com.getpostman.Postman", "com.usebruno.Bruno",
+        "io.podman_desktop.PodmanDesktop", "io.qt.QtCreator", "org.gnome.Builder" ] },
+    Shelf { en: "Files, passwords, network", ru: "Файлы, пароли, сеть", cats: &["Network", "FileTransfer", "P2P", "RemoteAccess", "Security"], but: &["WebBrowser", "InstantMessaging", "Chat", "Email"], ids: &[
+        "org.qbittorrent.qBittorrent", "com.transmissionbt.Transmission", "org.localsend.localsend_app", "com.bitwarden.desktop", "org.keepassxc.KeePassXC",
+        "com.rustdesk.RustDesk", "com.anydesk.Anydesk", "org.remmina.Remmina", "com.nextcloud.desktopclient.nextcloud", "com.dropbox.Client",
+        "org.filezillaproject.Filezilla", "com.protonvpn.www", "org.cryptomator.Cryptomator" ] },
+    Shelf { en: "The system", ru: "Система", cats: &["System", "Utility"], but: &[], ids: &[
+        "com.github.tchx84.Flatseal", "io.github.flattool.Warehouse", "it.mijorus.gearlever", "io.missioncenter.MissionCenter", "net.nokyan.Resources", "org.gnome.Boxes",
+        "org.virt_manager.virt-manager", "org.kde.filelight", "org.gnome.baobab", "org.bleachbit.BleachBit", "org.gnome.DejaDup", "org.freedesktop.Piper",
+        "io.github.antimicrox.antimicrox", "org.kde.ark", "io.github.peazip.PeaZip" ] },
+    Shelf { en: "Learning and science", ru: "Учёба и наука", cats: &["Education", "Science"], but: &[], ids: &[] },
+];
+
+/// A category's words, so that "браузер" finds browsers whose authors wrote
+/// nothing in Russian.
+#[rustfmt::skip]
+const WORDS: &[(&str, &str)] = &[
+    ("WebBrowser", "браузер интернет browser"), ("InstantMessaging", "мессенджер чат общение messenger"), ("Chat", "мессенджер чат общение"), ("Email", "почта mail"),
+    ("Player", "плеер проигрыватель"), ("Video", "видео"), ("Audio", "звук аудио музыка"), ("Music", "музыка"), ("AudioVideoEditing", "монтаж редактор видео"),
+    ("Game", "игра игры"), ("Emulator", "эмулятор приставка"), ("Graphics", "графика рисование картинки"), ("RasterGraphics", "рисовать рисование"), ("Photography", "фото фотографии"),
+    ("Office", "офис документы"), ("WordProcessor", "текст документы word"), ("Spreadsheet", "таблицы excel"), ("TextEditor", "текстовый редактор блокнот"),
+    ("Development", "разработка программирование"), ("IDE", "среда разработки"), ("P2P", "торрент torrent"), ("FileTransfer", "загрузка скачать файлы"),
+    ("RemoteAccess", "удалённый доступ удаленный"), ("Security", "безопасность пароли"), ("Calculator", "калькулятор"), ("Calendar", "календарь"), ("Archiving", "архиватор архив"),
+    ("FileManager", "файловый менеджер файлы"), ("TerminalEmulator", "терминал консоль"), ("Education", "учёба учеба обучение"), ("Recorder", "запись экрана диктофон"),
+    ("Finance", "финансы деньги бюджет"), ("Viewer", "просмотр"), ("Science", "наука"), ("Clock", "часы таймер"),
+];
+
+pub fn words(p: &Pkg) -> impl Iterator<Item = &'static str> + '_ {
+    WORDS.iter().filter(|w| p.cats.iter().any(|c| c == w.0)).map(|w| w.1)
+}
+
+/// Chosen by hand for some shelf.
+pub fn known(id: &str) -> bool {
+    SHELVES.iter().any(|s| s.ids.contains(&id))
+}

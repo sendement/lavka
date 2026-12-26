@@ -1,0 +1,30 @@
+[package]
+name = "lavka"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Gamepad-first app store: Flatpak now, Nix next"
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.36"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
+gilrs = "0.11"
+crossbeam-channel = "0.5"
+dirs = "7"
+ureq = "3"
+quick-xml = "0.38"
+flate2 = "1"
+sha1 = "0.10"
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[dev-dependencies]
+egui_kittest = { version = "0.36", features = ["wgpu", "snapshot", "eframe"] }

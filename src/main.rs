@@ -1,0 +1,40 @@
+//! Lavka: a store of programs for a gamepad, a keyboard and a mouse alike.
+
+mod app;
+mod catalog;
+mod flatpak;
+mod fonts;
+mod i18n;
+mod images;
+#[allow(dead_code)]
+mod input;
+#[allow(dead_code)]
+mod keyboard;
+mod osk;
+mod picks;
+mod search;
+#[cfg(test)]
+mod shots;
+mod ui;
+
+fn main() -> eframe::Result {
+    i18n::detect();
+    osk::choose_layouts();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Lavka")
+            .with_app_id("lavka")
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([560.0, 400.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "lavka",
+        options,
+        Box::new(|cc| {
+            fonts::install(&cc.egui_ctx);
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            Ok(Box::new(app::App::new(cc.egui_ctx.clone())))
+        }),
+    )
+}

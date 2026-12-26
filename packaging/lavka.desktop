@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Lavka
+GenericName=Software store
+GenericName[ru]=Магазин программ
+Comment=Find, install and remove programs with a gamepad, a keyboard or a mouse
+Comment[ru]=Найти, установить и удалить программу геймпадом, клавиатурой или мышью
+Exec=lavka
+Icon=lavka
+Terminal=false
+StartupWMClass=lavka
+Categories=System;PackageManager;
+Keywords=store;install;flatpak;package;магазин;установить;программы;
