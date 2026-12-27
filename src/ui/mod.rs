@@ -11,7 +11,7 @@ mod side;
 
 use egui::{Color32, FontId, Id, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::app::{App, BASKET, Job, Line, SEARCH, SYSTEM, Scroll, State, View, WORK};
+use crate::app::{App, BASKET, CLEAN, Head, Job, Line, SEARCH, SYSTEM, Scroll, State, View, WORK};
 use crate::catalog::Source;
 use crate::i18n::{programs, t};
 use crate::input::Action;
@@ -68,6 +68,13 @@ fn zoom(points: egui::Vec2) -> f32 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // At most ~120 frames a second when they come back to back: without
+        // vsync nothing else holds them.
+        const FRAME: std::time::Duration = std::time::Duration::from_micros(8_333);
+        if let Some(rest) = self.last_frame.and_then(|t| FRAME.checked_sub(t.elapsed())) {
+            std::thread::sleep(rest);
+        }
+        self.last_frame = Some(std::time::Instant::now());
         let ctx = ui.ctx().clone();
         self.pump();
         self.keys(&ctx);
@@ -176,6 +183,11 @@ impl App {
                 if let Some(id) = id.as_deref().filter(|i| self.job(i).is_none()) {
                     v.push((Btn::X, basket(id)));
                 }
+            }
+            View::Clean { sel, .. } => {
+                v.push((Btn::A, if sel.is_none() { t("Press", "Нажать") } else { t("Mark", "Отметить") }));
+                let all = self.junk.iter().flatten().all(|j| j.on);
+                v.push((Btn::View, if all { t("None", "Снять все") } else { t("Mark all", "Отметить все") }));
             }
             View::Search { sel: None, .. } => v.push((Btn::A, t("Type", "Ввести"))),
             _ => {
@@ -295,6 +307,7 @@ impl App {
                 }
             }
             View::Installed { sel, down } => opened = self.own(ui, area, sel, down),
+            View::Clean { sel, down } => self.clean_view(ui, area, sel, down),
             View::Updates { sel, down } => opened = self.updates_view(ui, area, sel, down),
             View::Settings { sel, down } => self.settings(ui, area, sel, down),
             View::Basket { sel, down } => opened = self.basket_view(ui, area, self.lines(), sel, down),
@@ -499,6 +512,7 @@ impl App {
                     Op::Update => t("Updating", "Обновляю"),
                     Op::Remove => t("Removing", "Удаляю"),
                     Op::Back => t("Undoing", "Возвращаю"),
+                    Op::Clean => t("Tidying up", "Убираю"),
                     Op::Try => t("Getting ready", "Подготовка"),
                 };
                 let mut out = what.to_owned();
@@ -516,7 +530,7 @@ impl App {
             State::Done => match j.op {
                 Op::Install => t("Installed", "Установлено"),
                 Op::Update | Op::System => t("Updated", "Обновлено"),
-                Op::Remove => t("Removed", "Удалено"),
+                Op::Remove | Op::Clean => t("Removed", "Удалено"),
                 Op::Back => t("As it was", "Возвращено"),
                 Op::Try => t("Started without installing", "Запущено без установки"),
             }
@@ -652,19 +666,22 @@ impl App {
     // ------------------------------------------------- installed, basket
 
     fn own(&mut self, ui: &mut Ui, area: Rect, sel: &mut Option<usize>, down: &mut Scroll) -> Option<String> {
-        let undo = self.can_undo();
         let ids = self.installed_ids().to_vec();
-        if sel.is_none() && !undo && !ids.is_empty() {
-            *sel = Some(0);
-        }
         let mut rest = area;
-        if undo {
-            let s = t("Undo the last change", "Отменить последнее изменение");
-            if self.heading(ui, area, side::title(self.tab), Some((s, false, sel.is_none() && self.side.is_none()))) {
-                *sel = None;
-                self.ask_back();
-            }
-            rest.min.y += 62.0;
+        rest.min.y += 62.0;
+        let heads = self.heads();
+        self.head = self.head.min(heads.len() - 1);
+        let on = (sel.is_none() && self.side.is_none()).then_some(self.head);
+        let names: Vec<&str> = heads
+            .iter()
+            .map(|h| match h {
+                Head::Undo => t("Undo the last change", "Отменить последнее изменение"),
+                Head::Clean => t("Remove what is not needed", "Убрать ненужное"),
+            })
+            .collect();
+        if let Some(n) = self.headings(ui, area, side::title(self.tab), &names, on) {
+            (*sel, self.head) = (None, n);
+            self.press_head(n);
         }
         let head = if self.all { format!("{}: {}", t("In all", "Всего"), ids.len()) } else { programs(ids.len()) };
         let opened = self.cards(ui, rest, &head, &ids, sel, down);
@@ -791,7 +808,13 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(r, 10.0, card_fill(on, resp.hovered()));
         let at = Rect::from_min_size(r.min + vec2(14.0, 11.0), vec2(50.0, 50.0));
-        if id == SYSTEM { letter(&p, at, "↻", id) } else { self.icon(&p, at, id) }
+        if id == SYSTEM {
+            letter(&p, at, "↻", id)
+        } else if id.starts_with(CLEAN) {
+            icons::icon(&p, at.center(), 28.0, icons::Ic::Clean, bright())
+        } else {
+            self.icon(&p, at, id)
+        }
         let x = r.left() + 80.0;
         line(&p, pos2(x, r.top() + 24.0), &self.name(id), 18.0, TEXT, r.width() - 100.0);
         let w = if bar.is_some() { r.width() * 0.45 } else { r.width() - 100.0 };

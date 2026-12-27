@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
+use crate::clean::{self, Junk};
 use crate::catalog::{self, Art, Catalog, Offer, Pkg, Source};
 use crate::config::{self, Config};
 use crate::i18n::{self, t};
@@ -64,6 +65,8 @@ pub enum Msg {
     Sizes(String, Option<(String, String)>),
     /// The catalogue is being fetched, or how that ended.
     Fetch(Option<Result<(), String>>),
+    /// What nobody needs.
+    Junk(Vec<Junk>),
     /// What would go, for the question of this number.
     Plan(u64, Result<Plan, String>),
     Began(Vec<u64>),
@@ -98,6 +101,8 @@ impl Job {
 
 /// The card of the system's own update.
 pub const SYSTEM: &str = "system";
+/// "clean/pacman": the tidying of a store.
+pub const CLEAN: &str = "clean/";
 
 /// Of pacman's a few go in one: one password, one transaction.
 struct Order {
@@ -123,6 +128,8 @@ pub struct Scroll {
 pub enum View {
     /// `sel` None: "Update all".
     Updates { sel: Option<usize>, down: Scroll },
+    /// What nobody needs; `sel` None: "Remove the marked".
+    Clean { sel: Option<usize>, down: Scroll },
     /// What goes on and is done.
     Work { sel: usize, down: Scroll },
     Settings { sel: usize, down: Scroll },
@@ -230,6 +237,13 @@ pub struct Ask {
     flathub: bool,
 }
 
+/// A button over the installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Head {
+    Undo,
+    Clean,
+}
+
 /// What a page's button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Do {
@@ -327,6 +341,12 @@ pub struct App {
     /// The last thing used was a gamepad: its hints, its keyboard.
     pub by_pad: bool,
     pub note: Option<(String, Instant)>,
+    /// None: still looking.
+    pub junk: Option<Vec<Junk>>,
+    /// Which of the buttons over the installed.
+    pub head: usize,
+    /// When the last frame began (paced by hand: no vsync, see main.rs).
+    pub last_frame: Option<Instant>,
     /// How many columns a grid has now, for the buttons to walk by.
     pub columns: usize,
     /// A page's text goes on below the screen by so much.
@@ -379,7 +399,7 @@ impl App {
             tabs: [
                 vec![View::Home { row: 0, at: 0, open: vec![false; picks::SHELVES.len()], down: Scroll::default() }],
                 vec![View::Search { sel: None, down: Scroll::default() }],
-                vec![View::Installed { sel: None, down: Scroll::default() }],
+                vec![View::Installed { sel: Some(0), down: Scroll::default() }],
                 vec![View::Basket { sel: 0, down: Scroll::default() }],
                 vec![View::Updates { sel: None, down: Scroll::default() }],
                 vec![View::Work { sel: 0, down: Scroll::default() }],
@@ -398,6 +418,9 @@ impl App {
             by_pad: false,
             note: None,
             columns: 3,
+            junk: None,
+            head: 0,
+            last_frame: None,
             below: 0.0,
             fullscreen: false,
         };
@@ -527,6 +550,9 @@ impl App {
     pub fn name(&self, id: &str) -> String {
         if id == SYSTEM {
             return t("System update", "Обновление системы").into();
+        }
+        if let Some(s) = id.strip_prefix(CLEAN) {
+            return format!("{}: {s}", t("Not needed", "Ненужное"));
         }
         self.pkg(id).map_or_else(|| id.to_owned(), |p| p.name.clone())
     }
@@ -788,8 +814,9 @@ impl App {
         let first = |sel: &Option<usize>| sel.is_none_or(|s| s % self.columns.max(1) == 0);
         match self.view() {
             View::Home { at: sel, .. } | View::Shelf { sel, .. } => sel % self.columns.max(1) == 0,
+            View::Installed { sel: None, .. } => self.head == 0,
             View::Search { sel, .. } | View::Installed { sel, .. } => first(sel),
-            View::Updates { .. } | View::Basket { .. } | View::Work { .. } => true,
+            View::Clean { .. } | View::Updates { .. } | View::Basket { .. } | View::Work { .. } => true,
             View::Page { row, btn, shot, .. } => match row {
                 0 => *btn == 0,
                 1 => *shot == 0,
@@ -988,6 +1015,7 @@ impl App {
                 }
                 self.fetch_error = r.and_then(Result::err);
             }
+            Msg::Junk(j) => self.junk = Some(j),
             Msg::Began(n) => n.iter().for_each(|n| self.set(*n, State::Going(Step::default()))),
             Msg::Step(n, s) => n.iter().for_each(|n| self.set(*n, State::Going(s.clone()))),
             Msg::Ended(all, r) => self.ended(all, r),
@@ -1020,6 +1048,7 @@ impl App {
                     Op::Install => format!("{}: {names}", t("Installed", "Установлено")),
                     Op::Update => format!("{}: {names}", t("Updated", "Обновлено")),
                     Op::Remove => format!("{}: {names}", t("Removed", "Удалено")),
+                    Op::Clean => t("What was not needed is gone", "Ненужное убрано").into(),
                     Op::Back => t("Programs are as they were before", "Программы как были до этого").into(),
                     Op::Try => format!("{}: {names}", t("Starting without installing", "Запускаю без установки")),
                     Op::System if first.source == Source::Nix => t("The system is updated. A new kernel, if any, works after a restart", "Система обновлена. Новое ядро, если оно было, заработает после перезагрузки").into(),
@@ -1031,6 +1060,9 @@ impl App {
         }
         if !work::dry() {
             self.read_installed(if first.source == Source::Aur { Source::Pacman } else { first.source });
+            if first.op == Op::Clean {
+                self.look_for_junk();
+            }
             // The versions on offer are others now.
             if first.op == Op::System
                 && let Some(s) = self.stores
@@ -1136,7 +1168,7 @@ impl App {
     /// Sends the wishes to work: each of Flatpak's by itself, pacman's
     /// together.
     pub fn go(&mut self, all: Vec<Want>) {
-        if all.iter().any(|w| w.source == Source::Nix && w.op != Op::Try) && !work::dry() && !nix::joined() {
+        if all.iter().any(|w| w.source == Source::Nix && !matches!(w.op, Op::Try | Op::Clean)) && !work::dry() && !nix::joined() {
             return self.ask_to_join();
         }
         let mut packs: Vec<Order> = Vec::new();
@@ -1146,6 +1178,13 @@ impl App {
         for mut w in all {
             self.basket.retain(|b| b.id != w.id);
             if self.job(&w.id).is_some() {
+                continue;
+            }
+            if w.op == Op::Clean {
+                let what = self.junk.iter().flatten().filter(|j| j.on && j.source == w.source).map(|j| (j.id.clone(), String::new(), j.system)).collect();
+                let n = self.number();
+                self.jobs.push(Job { n, id: w.id, source: w.source, op: w.op, state: State::Waiting });
+                packs.push(Order { jobs: vec![n], source: w.source, op: w.op, what, review: None });
                 continue;
             }
             let what = if matches!(w.op, Op::System | Op::Back) {
@@ -1285,11 +1324,12 @@ impl App {
                 q.text = e;
             }
             Ok(p) => {
-                if !p.along.is_empty() {
-                    let more = if p.along.len() > 12 { format!(" {} {}", t("and more:", "и ещё"), p.along.len() - 12) } else { String::new() };
-                    q.text += &format!("\n{}: {}{more}.", t("No longer needed, go along", "Вместе уйдёт ненужное другим"), p.along[..p.along.len().min(12)].join(", "));
+                if p.bytes > 0 {
+                    q.text += &format!("\n{}: {}.", t("Frees", "Освободится"), human(p.bytes));
                 }
-                q.text += &format!("\n{}: {}.", t("Frees", "Освободится"), human(p.bytes));
+                if !p.along.is_empty() {
+                    q.text += &format!("\n{}: {}.", t("No longer needed, go along", "Вместе уйдёт ненужное другим"), some_of(&p.along));
+                }
                 if !p.serious.is_empty() {
                     q.warn = format!("{}: {}", t("The desktop, sound or network may stop working", "Может перестать работать рабочий стол, звук или сеть"), p.serious.join(", "));
                 }
@@ -1365,6 +1405,75 @@ impl App {
         let then = vec![Want { id: SYSTEM.into(), source: Source::Nix, op: Op::Back }];
         let n = self.number();
         self.ask = Some(Ask { n, title: t("Undo the last change?", "Отменить последнее изменение?").into(), text: text.join("\n"), yes: t("Undo", "Вернуть"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
+    }
+
+    /// Buttons over the installed.
+    pub fn heads(&self) -> Vec<Head> {
+        let undo = self.can_undo().then_some(Head::Undo);
+        undo.into_iter().chain([Head::Clean]).collect()
+    }
+
+    pub fn press_head(&mut self, n: usize) {
+        match self.heads().get(n) {
+            Some(Head::Undo) => self.ask_back(),
+            Some(Head::Clean) => {
+                self.look_for_junk();
+                self.tabs[self.tab].push(View::Clean { sel: None, down: Scroll::default() });
+            }
+            None => {}
+        }
+    }
+
+    fn look_for_junk(&mut self) {
+        self.junk = None;
+        let Some(s) = self.stores else { return };
+        self.bg(move |say| say(Msg::Junk(clean::find(s.pacman, s.flatpak, s.nix))));
+    }
+
+    /// Marks one or takes the mark off. With an old version of the system
+    /// always go the leftovers: else it would free nothing.
+    pub fn mark(&mut self, n: usize) {
+        let Some(all) = &mut self.junk else { return };
+        let Some(j) = all.get_mut(n) else { return };
+        j.on = !j.on;
+        let (on, source, rest) = (j.on, j.source, j.id == nix::REST);
+        if source == Source::Nix && on != rest {
+            for j in all.iter_mut().filter(|j| j.source == Source::Nix && (j.id == nix::REST) != rest) {
+                j.on = on;
+            }
+        }
+    }
+
+    /// All of them, or none when all are.
+    pub fn mark_all(&mut self) {
+        if let Some(all) = &mut self.junk {
+            let on = all.iter().any(|j| !j.on);
+            all.iter_mut().for_each(|j| j.on = on);
+        }
+    }
+
+    pub fn ask_clean(&mut self) {
+        let all: Vec<Junk> = self.junk.iter().flatten().filter(|j| j.on).cloned().collect();
+        if all.is_empty() {
+            return;
+        }
+        let mut then: Vec<Want> = Vec::new();
+        let mut text = Vec::new();
+        for s in [Source::Pacman, Source::Flatpak, Source::Nix] {
+            let names: Vec<&str> = all.iter().filter(|j| j.source == s).map(|j| if s == Source::Nix && j.id != nix::REST { j.id.as_str() } else { j.name.as_str() }).collect();
+            if names.is_empty() {
+                continue;
+            }
+            let what = if s == Source::Nix { t("Versions of NixOS", "Версии NixOS") } else { s.name() };
+            text.push(format!("{what}: {}.", some_of(&names)));
+            then.push(Want { id: format!("{CLEAN}{}", s.name()), source: s, op: Op::Clean });
+        }
+        if all.iter().any(|j| j.source == Source::Nix && j.id != nix::REST) {
+            text.push(t("They leave the boot menu too. The one in use stays.", "Из меню загрузки они тоже уйдут. Та, что работает сейчас, останется.").into());
+        }
+        let n = self.number();
+        self.bg(move |say| say(Msg::Plan(n, clean::plan(&all))));
+        self.ask = Some(Ask { n, title: t("Remove the marked?", "Убрать отмеченное?").into(), text: text.join("\n"), yes: t("Remove", "Убрать"), on_yes: false, wait: true, no: false, warn: String::new(), then, flathub: false });
     }
 
     pub fn press(&mut self, id: &str, what: Do) {
@@ -1528,6 +1637,7 @@ impl App {
             }
             Action::Actions => return self.type_query(),
             Action::Menu => return self.to_tab(BASKET),
+            Action::View if matches!(self.view(), View::Clean { .. }) => return self.mark_all(),
             Action::View if matches!(self.view(), View::Search { .. } | View::Installed { .. }) => return self.toggle_all(),
             _ => {}
         }
@@ -1554,8 +1664,9 @@ impl App {
             if q.flathub {
                 return self.fetch();
             }
+            let clean = q.then.iter().any(|w| w.op == Op::Clean);
             self.go(q.then);
-            if self.tab == BASKET || self.tab == UPDATES {
+            if self.tab == BASKET || self.tab == UPDATES || clean {
                 self.see_work();
             }
         }
@@ -1609,7 +1720,7 @@ impl App {
             View::Search { sel, .. } => self.hits.get((*sel)?).cloned(),
             View::Installed { sel, .. } => self.installed_ids().get((*sel)?).cloned(),
             View::Updates { sel, .. } => self.ups().into_iter().nth((*sel)?)?.id,
-            View::Settings { .. } => None,
+            View::Settings { .. } | View::Clean { .. } => None,
             View::Basket { sel, .. } => match self.lines().get(*sel)? {
                 Line::Want(id) => Some(id.clone()),
                 _ => None,
@@ -1634,7 +1745,8 @@ impl App {
         let (hits, own, lines) = (self.hits.len(), self.own.len(), if self.tab == WORK { self.work_lines() } else { self.lines() });
         let ups = if self.tab == UPDATES { self.ups().len() } else { 0 };
         let sets = self.sets();
-        let undo = self.can_undo();
+        let heads = self.heads().len();
+        let junk = self.junk.as_ref().map_or(0, Vec::len);
         let below = self.below;
         let (buttons, shots) = match self.view() {
             View::Page { id, .. } | View::Shot { id, .. } => (self.buttons(id), self.pkg(id).map_or(0, |p| p.shots.len())),
@@ -1674,12 +1786,25 @@ impl App {
             }
             View::Installed { sel, down } => {
                 match (*sel, a) {
-                    (None, Action::Accept) if undo => return self.ask_back(),
+                    (None, Action::Accept) => return self.press_head(self.head),
+                    (None, Action::Left) => return self.head = self.head.saturating_sub(1),
+                    (None, Action::Right) => return self.head = (self.head + 1).min(heads - 1),
                     (None, Action::Down) if own > 0 => *sel = Some(0),
                     (None, _) => {}
                     (Some(s), _) => *sel = grid(a, s, own, cols),
                 }
                 down.follow = true;
+            }
+            View::Clean { sel, down } => {
+                down.follow = true;
+                match (*sel, a) {
+                    (None, Action::Accept) => return self.ask_clean(),
+                    (None, Action::Down) if junk > 0 => *sel = Some(0),
+                    (None, _) => {}
+                    (Some(s), Action::Accept | Action::Select) => return self.mark(s),
+                    (Some(s), _) => *sel = grid(a, s, junk, 1),
+                }
+                return;
             }
             View::Updates { sel, down } => {
                 match (*sel, a) {
@@ -1905,7 +2030,7 @@ fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
             let mut keep = left.iter();
             o.jobs.retain(|_| *keep.next().unwrap_or(&true));
             let mut keep = left.iter();
-            if o.source != Source::Aur {
+            if o.source != Source::Aur && o.op != Op::Clean {
                 o.what.retain(|_| *keep.next().unwrap_or(&true));
             }
         }
@@ -1920,6 +2045,7 @@ fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
         let mut tell = |s| say(Msg::Step(o.jobs.clone(), s));
         let mut hint = None;
         let r = match o.source {
+            _ if o.op == Op::Clean => clean::run(o.source, &o.what, &mut tell).map(|word| hint = word),
             Source::Pacman => {
                 let names: Vec<String> = o.what.iter().map(|w| w.0.clone()).collect();
                 pacman::run(o.op, &names, &mut tell)
@@ -2041,6 +2167,13 @@ fn read_installed(s: Source) -> InstalledBy {
                 .collect()
         }
     }
+}
+
+/// The first of them, and how many more: a question has little room.
+fn some_of<S: AsRef<str>>(all: &[S]) -> String {
+    const N: usize = 8;
+    let s = all.iter().take(N).map(S::as_ref).collect::<Vec<_>>().join(", ");
+    if all.len() > N { format!("{s} {} {}", t("and more:", "и ещё"), all.len() - N) } else { s }
 }
 
 /// "120 МБ".

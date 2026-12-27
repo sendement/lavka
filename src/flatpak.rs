@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+use crate::catalog::Source;
+use crate::clean::Junk;
 use crate::i18n::t;
 use crate::work::{self, Op, Stage, Step, dry, pretend};
 
@@ -135,9 +137,50 @@ pub fn run(op: Op, remote: &str, id: &str, system: bool, tell: &mut dyn FnMut(St
     match op {
         Op::Install => on_terminal(&["install", "-y", place, remote, id], tell),
         Op::Update => on_terminal(&["update", "-y", place, id], tell),
-        Op::System | Op::Back | Op::Try => Err(String::new()),
+        Op::System | Op::Back | Op::Try | Op::Clean => Err(String::new()),
         Op::Remove => on_terminal(&["uninstall", "-y", place, id], tell),
     }
+}
+
+/// Runtimes that no program needs. Asked for without a terminal Flatpak
+/// shows them and says "no" to itself.
+pub fn unused() -> Vec<Junk> {
+    let mut all = Vec::new();
+    for (place, system) in [("--user", false), ("--system", true)] {
+        let Ok(out) = flatpak().args(["uninstall", "--unused", place]).stderr(Stdio::null()).output() else { continue };
+        let list = ask(&["list", place, "--columns=ref,name,size"]).unwrap_or_default();
+        all.extend(parse_unused(&String::from_utf8_lossy(&out.stdout), &list, system));
+    }
+    all
+}
+
+/// " 1.\t   \torg.x.Platform\t46\tr"
+fn parse_unused(said: &str, list: &str, system: bool) -> Vec<Junk> {
+    let known: HashMap<String, (&str, &str)> = list
+        .lines()
+        .filter_map(|l| {
+            let mut c = l.split('\t');
+            let mut r = c.next()?.split('/');
+            let (id, branch) = (r.next()?, r.nth(1)?);
+            Some((format!("{id}//{branch}"), (c.next()?.trim(), c.next()?.trim())))
+        })
+        .collect();
+    said.lines()
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split('\t').map(str::trim).collect();
+            let [n, .., id, branch, "r"] = c[..] else { return None };
+            let fine = n.ends_with('.') && is_id(id) && !branch.is_empty() && branch.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c));
+            let id = fine.then(|| format!("{id}//{branch}"))?;
+            let (name, size) = known.get(&id).copied().unwrap_or_default();
+            let name = if name.is_empty() { id.clone() } else { format!("{name} {branch}") };
+            Some(Junk { source: Source::Flatpak, note: id.clone(), name, bytes: crate::pacman::bytes(size), system, on: true, id })
+        })
+        .collect()
+}
+
+pub fn drop_unused(ids: &[&str], system: bool, tell: &mut dyn FnMut(Step)) -> Result<(), String> {
+    let args: Vec<&str> = ["uninstall", "-y", "--runtime", if system { "--system" } else { "--user" }].into_iter().chain(ids.iter().copied()).collect();
+    on_terminal(&args, tell)
 }
 
 fn on_terminal(args: &[&str], tell: &mut dyn FnMut(Step)) -> Result<(), String> {
@@ -221,6 +264,30 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(m["org.a.B"], Installed { name: "Ab".into(), version: "1.1".into(), size: "30 MB".into(), system: false });
         assert!(m["org.c.D"].system);
+    }
+
+    #[test]
+    fn the_unused() {
+        let said = "\n\n 1.\t   \torg.freedesktop.Platform.GL.default\t26.08\tr\n 2.\t   \torg.x.Gone\t1\tr\n\nProceed with these changes to the user installation? [Y/n]: n\n";
+        let j = parse_unused(said, "org.freedesktop.Platform.GL.default/x86_64/26.08\tMesa\t469.9\u{a0}MB\n", false);
+        assert_eq!((j.len(), j[0].id.as_str(), j[0].name.as_str(), j[0].bytes), (2, "org.freedesktop.Platform.GL.default//26.08", "Mesa 26.08", 469_900_000));
+        assert_eq!(parse_unused("Nothing unused to uninstall\n", "", false), []);
+    }
+
+    /// What is unused in a throwaway folder goes:
+    /// FLATPAK_USER_DIR=… cargo test real_unused -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_unused() {
+        let dir = std::env::var("FLATPAK_USER_DIR").expect("a throwaway FLATPAK_USER_DIR");
+        assert!(dir.contains("lavka-dev"));
+        let own = || unused().into_iter().filter(|j| !j.system).collect::<Vec<_>>();
+        let all = own();
+        println!("{all:?}");
+        assert!(!all.is_empty());
+        assert_eq!(own(), all, "looking changes nothing");
+        drop_unused(&all.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), false, &mut |_| {}).unwrap();
+        assert_eq!(own(), []);
     }
 
     #[test]

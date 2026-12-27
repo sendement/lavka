@@ -416,12 +416,16 @@ pub fn install(r: &Review, tell: &mut dyn FnMut(Step)) -> Result<(), String> {
     let need = missing(&r.repo);
     if !need.is_empty() {
         pacman::root(&["-S", "--needed", "--asdeps", "--noconfirm", "--"], &need, tell)?;
+        crate::clean::remember(need.iter().map(|n| clean(n).to_owned()));
     }
     for (i, b) in r.bases.iter().enumerate() {
         let part = (r.bases.len() > 1).then_some((i as u32 + 1, r.bases.len() as u32));
         let built = build(b, &mut |note| tell(Step { stage: Stage::Build, part, note, ..Default::default() }))?;
         let how: &[&str] = if b.along { &["-U", "--noconfirm", "--asdeps", "--"] } else { &["-U", "--noconfirm", "--"] };
         pacman::root(how, &built, tell)?;
+        if b.along {
+            crate::clean::remember(std::iter::once(b.name.clone()));
+        }
         if let Some(f) = seen_file(&b.name) {
             let _ = f.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(f, &b.commit);

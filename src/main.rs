@@ -3,6 +3,7 @@
 mod app;
 mod aur;
 mod catalog;
+mod clean;
 mod config;
 mod desktop;
 mod flatpak;
@@ -32,6 +33,10 @@ fn main() -> eframe::Result {
             .with_app_id("lavka")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([560.0, 400.0]),
+        // No waiting for the display: on Wayland a window that is not seen
+        // gets no frame callbacks, the wait never ended and the desktop took
+        // Lavka for hung. Frames are paced in App::ui.
+        glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
     eframe::run_native(

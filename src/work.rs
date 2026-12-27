@@ -19,6 +19,8 @@ pub enum Op {
     Back,
     /// NixOS: started without installing.
     Try,
+    /// What nobody needs any more.
+    Clean,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

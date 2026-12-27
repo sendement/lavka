@@ -165,6 +165,38 @@ fn news(s: &str) -> Vec<New> {
         .collect()
 }
 
+/// Came along with others and are needed by none now, not even as an option.
+pub fn orphans() -> Vec<String> {
+    lines("pacman", &["-Qdtq"]).into_iter().filter(|n| is_name(n) && !NEVER.contains(&n.as_str()) && !kernel(n)).collect()
+}
+
+pub fn files(names: &[String]) -> HashMap<String, Vec<String>> {
+    let mut all: HashMap<String, Vec<String>> = HashMap::new();
+    if !names.is_empty() {
+        let args: Vec<&str> = ["-Ql", "--"].into_iter().chain(names.iter().map(String::as_str)).collect();
+        for l in lines("pacman", &args) {
+            if let Some((n, f)) = l.split_once(' ') {
+                all.entry(n.into()).or_default().push(f.into());
+            }
+        }
+    }
+    all
+}
+
+/// "12.34 MiB", "469.9 MB".
+pub fn bytes(s: &str) -> u64 {
+    let s = s.replace('\u{a0}', " ");
+    let mut w = s.split_whitespace();
+    let (Some(Ok(n)), Some(u)) = (w.next().map(|n| n.replace(',', ".").parse::<f64>()), w.next()) else { return 0 };
+    let base: f64 = if u.contains('i') { 1024.0 } else { 1000.0 };
+    let up = "BKMGT".find(u.to_uppercase().chars().next().unwrap_or('B')).unwrap_or(0);
+    (n * base.powi(up as i32)) as u64
+}
+
+pub fn serious(n: &str) -> bool {
+    SERIOUS.contains(&n) || n.contains("nvidia")
+}
+
 /// What goes when these go.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
@@ -211,7 +243,7 @@ fn weigh(names: &[String], out: &str) -> Result<Plan, String> {
             return Err(format!("{}: {n}", t("The system will not work without it", "Без этого система не будет работать")));
         }
         p.bytes += size.trim().parse::<u64>().unwrap_or(0);
-        if SERIOUS.contains(&n) || n.contains("nvidia") {
+        if serious(n) {
             p.serious.push(n.into());
         }
         if !names.iter().any(|x| x == n) {
@@ -238,7 +270,7 @@ pub fn run(op: Op, names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), S
         }
         Op::System => &["-Syu", "--noconfirm"],
         // Of one alone Arch may break.
-        Op::Back | Op::Try => return Err(String::new()),
+        Op::Back | Op::Try | Op::Clean => return Err(String::new()),
         Op::Update => return Err(t("It is updated with the system", "Обновляется вместе с системой").into()),
     };
     root(what, if op == Op::System { &[] } else { names }, tell)
@@ -368,6 +400,11 @@ mod tests {
         assert_eq!((b[1].0.name.as_str(), b[1].0.url.as_str(), b[1].1), ("zsh", "", true));
         let n = news("a 1-1 -> 2-1\nb 1-1 -> 2-1 [ignored]\nrubbish\n");
         assert_eq!(n, [New { name: "a".into(), from: "1-1".into(), to: "2-1".into() }]);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!((bytes("2.00 MiB"), bytes("470.0\u{a0}MB"), bytes("12 B"), bytes("1.5 kB"), bytes("")), (2 << 20, 470_000_000, 12, 1500, 0));
     }
 
     #[test]

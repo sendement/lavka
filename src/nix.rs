@@ -11,8 +11,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Offer, Source};
+use crate::clean::{Junk, quiet};
 use crate::i18n::t;
-use crate::work::{Stage, Step, bare, dry, on_terminal, pretend};
+use crate::work::{Ended, Stage, Step, bare, dry, on_terminal, pretend};
 
 const DIR: &str = "/etc/nixos";
 const FILE: &str = "/etc/nixos/lavka.nix";
@@ -420,9 +421,21 @@ pub fn run(w: &Work, tell: &mut dyn FnMut(Step)) -> Result<Option<String>, Strin
             ("change", write(&all))
         }
     };
-    let mut c = Command::new("run0");
-    c.args(["--background=", "--pty", "--description", "Lavka", "--", "/run/current-system/sw/bin/bash", "-c", SCRIPT, "lavka", what, &flake, &text]);
     let mut far = Far::default();
+    let e = as_root(SCRIPT, &[what, &flake, &text], &mut |s| far.see(s), tell)?;
+    match e.code {
+        _ if e.ok => Ok(None),
+        Some(20) => Ok(Some(t("Done, but some service did not start: a restart may help", "Готово, но какая-то служба не запустилась: может помочь перезагрузка").into())),
+        _ if e.stopped => Err(t("Stopped, nothing has changed", "Остановлено, ничего не изменилось").into()),
+        _ => Err(reason(&e.said)),
+    }
+}
+
+/// A script as root, after the desktop's own window has asked for the
+/// password; `see` tells what its words mean.
+fn as_root(script: &str, args: &[&str], see: &mut dyn FnMut(&str) -> Option<Step>, tell: &mut dyn FnMut(Step)) -> Result<Ended, String> {
+    let mut c = Command::new("run0");
+    c.args(["--background=", "--pty", "--description", "Lavka", "--", "/run/current-system/sw/bin/bash", "-c", script, "lavka"]).args(args);
     let mut nobody = false;
     let e = on_terminal(c, raw, &mut |s| {
         // No window for the password: it is asked for here, where nobody is.
@@ -430,24 +443,154 @@ pub fn run(w: &Work, tell: &mut dyn FnMut(Step)) -> Result<Option<String>, Strin
             nobody = true;
             crate::work::stop();
         }
-        if let Some(s) = far.see(&s.note) {
+        if let Some(s) = see(&s.note) {
             tell(s);
         }
     })?;
     if nobody {
         return Err(reason("Not authorized"));
     }
-    let log = root_dir().map(|d| d.join("last.log"));
-    if let Some(l) = &log {
-        let _ = std::fs::create_dir_all(l.parent().unwrap_or(l));
+    if let Some(l) = root_dir().map(|d| d.join("last.log")) {
+        let _ = std::fs::create_dir_all(l.parent().unwrap_or(&l));
         let _ = std::fs::write(l, &e.said);
     }
+    Ok(e)
+}
+
+const PROFILES: &str = "/nix/var/nix/profiles";
+/// The line of `old` for everything that no version holds.
+pub const REST: &str = "rest";
+/// So many of the newest versions are not offered to go by themselves.
+const KEEP: usize = 3;
+
+/// Versions of the system, the newest first: number, where it lies, since
+/// when.
+fn versions() -> Vec<(u32, PathBuf, std::time::SystemTime)> {
+    let mut all: Vec<_> = std::fs::read_dir(PROFILES)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_str()?.strip_prefix("system-")?.strip_suffix("-link")?.parse().ok()?;
+            Some((n, std::fs::canonicalize(e.path()).ok()?, e.path().symlink_metadata().ok()?.modified().ok()?))
+        })
+        .collect();
+    all.sort_by_key(|v| std::cmp::Reverse(v.0));
+    all
+}
+
+/// What the computer runs, was started with, and will start with.
+fn in_use() -> Vec<PathBuf> {
+    [&format!("{PROFILES}/system"), "/run/current-system", "/run/booted-system"].iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect()
+}
+
+/// Versions that can go (those in use are not among them), and the rest.
+pub fn old() -> Vec<Junk> {
+    let used = in_use();
+    let mut all = Vec::new();
+    for (i, (n, dir, when)) in versions().into_iter().enumerate() {
+        if used.contains(&dir) {
+            continue;
+        }
+        let version = std::fs::read_to_string(dir.join("nixos-version")).unwrap_or_default();
+        let since = quiet("date", &["-d", &format!("@{}", when.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())), "+%d.%m.%Y %H:%M"]).output();
+        let since = since.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).unwrap_or_default();
+        let name = format!("{} {n}  ·  {since}", t("System version", "Версия системы"));
+        all.push(Junk { source: Source::Nix, id: n.to_string(), name, note: format!("NixOS {}", version.trim()), bytes: 0, system: true, on: i >= KEEP });
+    }
+    let bytes = dead();
+    if bytes > 1_000_000 || !all.is_empty() {
+        let (name, note) = (t("Leftovers", "Остатки"), t("Removed programs, tried ones, what builds needed", "Удалённые и попробованные программы, материалы сборок"));
+        all.push(Junk { source: Source::Nix, id: REST.into(), name: name.into(), note: note.into(), bytes, system: true, on: bytes > 1_000_000 || all.iter().any(|j| j.on) });
+    }
+    all
+}
+
+/// "/nix/store/…  12345" of each.
+fn weights(s: &str) -> HashMap<String, u64> {
+    s.lines().filter_map(|l| Some((l.split_whitespace().next()?.to_owned(), l.split_whitespace().last()?.parse().ok()?))).collect()
+}
+
+/// How much nothing holds even now.
+fn dead() -> u64 {
+    let Ok(out) = quiet("nix-store", &["--gc", "--print-dead"]).output() else { return 0 };
+    // Asked about one by one a path that is not whole would spoil the answer.
+    let mut c = nix();
+    c.args(["path-info", "--all", "-s"]).stderr(Stdio::null());
+    let all = c.output().map(|o| weights(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| all.get(l.trim())).sum()
+}
+
+/// What goes when these versions do, the leftovers too.
+pub fn frees(gone: &[u32]) -> u64 {
+    let of = |v: Vec<PathBuf>| {
+        if v.is_empty() {
+            return HashMap::new();
+        }
+        let mut c = nix();
+        c.args(["path-info", "-r", "-s"]).args(v).stderr(Stdio::null());
+        c.output().map(|o| weights(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    };
+    let (go, stay): (Vec<_>, Vec<_>) = versions().into_iter().partition(|v| gone.contains(&v.0));
+    let stay = of(stay.into_iter().map(|v| v.1).chain(in_use()).collect());
+    dead() + of(go.into_iter().map(|v| v.1).collect()).iter().filter(|p| !stay.contains_key(p.0)).map(|p| p.1).sum::<u64>()
+}
+
+/// The boot menu is made anew before anything is erased, so it never names
+/// what is not there. Versions in use are looked at once more.
+const CLEAN: &str = r#"
+cd /nix/var/nix/profiles || exit 11
+[ -r /etc/set-environment ] && . /etc/set-environment
+export LC_ALL=C.UTF-8
+trap '' INT TERM HUP
+gone=
+for n in "$@"; do
+  case $n in ''|*[!0-9]*) continue ;; esac
+  l=$(readlink -e "system-$n-link") || continue
+  for k in system /run/current-system /run/booted-system; do [ "$l" = "$(readlink -f "$k")" ] && continue 2; done
+  gone="$gone $n"
+done
+if [ -n "$gone" ]; then
+  nix-env -p /nix/var/nix/profiles/system --delete-generations $gone || exit 12
+  /nix/var/nix/profiles/system/bin/switch-to-configuration boot || exit 13
+fi
+trap - INT TERM HUP
+echo "lavka: cleaning"
+exec nix-store --gc
+"#;
+
+/// Ok: how much was freed, in words.
+pub fn clean(gone: &[u32], tell: &mut dyn FnMut(Step)) -> Result<Option<String>, String> {
+    let args: Vec<String> = gone.iter().map(u32::to_string).collect();
+    let (mut n, mut rest, mut cleaning) = (0, String::new(), false);
+    let mut see = |s: &str| {
+        rest += &bare(s);
+        let cut = rest.rfind('\n')? + 1;
+        for l in rest.drain(..cut).collect::<String>().lines() {
+            cleaning |= l.trim() == "lavka: cleaning";
+            n += u32::from(l.trim_start().starts_with("deleting '/nix/store/"));
+        }
+        let note = match n {
+            0 if cleaning => t("Looking for what is not needed", "Ищу ненужное").to_owned(),
+            0 => t("Putting the boot menu in order", "Привожу в порядок меню загрузки").to_owned(),
+            n => format!("{}: {n}", t("Erased", "Удалено")),
+        };
+        // The erasing may be cut short, what comes before may not.
+        Some(Step { stage: if cleaning { Stage::Build } else { Stage::Apply }, note, ..Default::default() })
+    };
+    let e = as_root(CLEAN, &args.iter().map(String::as_str).collect::<Vec<_>>(), &mut see, tell)?;
     match e.code {
-        _ if e.ok => Ok(None),
-        Some(20) => Ok(Some(t("Done, but some service did not start: a restart may help", "Готово, но какая-то служба не запустилась: может помочь перезагрузка").into())),
-        _ if e.stopped => Err(t("Stopped, nothing has changed", "Остановлено, ничего не изменилось").into()),
+        _ if e.ok => Ok(freed(&bare(&e.said)).map(|b| format!("{}: {}", t("Cleaned up, freed", "Ненужное убрано, освобождено"), crate::app::human(b)))),
+        Some(13) => Err(t("The old versions are out of the list, but the boot menu was not made anew: nothing is erased", "Старые версии убраны из списка, но меню загрузки не обновилось: с диска ничего не удалено").into()),
+        _ if e.stopped => Err(t("Stopped: what is left goes the next time", "Остановлено: остальное уберётся в следующий раз").into()),
         _ => Err(reason(&e.said)),
     }
+}
+
+/// "123 store paths deleted, 456.7 MiB freed"
+fn freed(said: &str) -> Option<u64> {
+    let l = said.lines().rev().find(|l| l.contains("store paths deleted"))?;
+    Some(crate::pacman::bytes(l.split_once("deleted,")?.1))
 }
 
 /// The text as it is: what it means depends on what was before.
@@ -592,6 +735,13 @@ mod tests {
         let k = serde_json::from_str::<Whole>(j).unwrap().packages.0;
         assert_eq!(k.iter().map(|e| e.attr.as_str()).collect::<Vec<_>>(), ["vlc", "zoom", "kdePackages.ark"]);
         assert_eq!((k[0].home.as_str(), k[0].license.as_str(), k[0].main, k[1].unfree), ("https://v.org", "GPL-2.0", true, true));
+    }
+
+    #[test]
+    fn what_was_freed() {
+        assert_eq!(freed("deleting unused links...\n12 store paths deleted, 1.50 GiB freed\n"), Some(1_610_612_736));
+        assert_eq!(freed("error: x"), None);
+        assert_eq!(weights("/nix/store/a-b \t 120\n/nix/store/c 7\n").values().sum::<u64>(), 127);
     }
 
     #[test]

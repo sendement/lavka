@@ -15,7 +15,7 @@ icons! {
     Home "layout-grid" Updates "circle-arrow-up" Installed "package-check" Basket "shopping-basket" Work "download"
     Settings "settings" Search "search" Back "arrow-left" Games "gamepad-2" Emulators "joystick" Web "globe"
     Talk "message-circle" Films "clapperboard" Paint "palette" Office "file-text" Code "code-xml" Files "folder-lock"
-    System "wrench" Learn "graduation-cap" Fold "chevron-up"
+    System "wrench" Learn "graduation-cap" Fold "chevron-up" Clean "brush-cleaning"
 }
 
 /// In the order of `picks::SHELVES`.

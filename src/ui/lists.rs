@@ -4,7 +4,7 @@ use egui::{Align2, Color32, FontId, Id, Rect, Sense, Stroke, StrokeKind, Ui, pos
 
 use super::draw::*;
 use super::{PAD, Scroll};
-use crate::app::{App, Set};
+use crate::app::{App, Set, human};
 use crate::i18n::{count, t};
 
 impl App {
@@ -25,6 +25,99 @@ impl App {
             self.by_pad = false;
         }
         resp.clicked()
+    }
+
+    /// The same with a few buttons; the one pressed.
+    pub(super) fn headings(&mut self, ui: &mut Ui, area: Rect, title: &str, names: &[&str], on: Option<usize>) -> Option<usize> {
+        let p = ui.painter().clone();
+        let y = area.top() + 36.0;
+        let mut right = area.right() - PAD;
+        let mut hit = None;
+        for (i, s) in names.iter().enumerate().rev() {
+            let w = button_width(&p, s);
+            let b = Rect::from_min_size(pos2(right - w, y - 21.0), vec2(w, 42.0));
+            let resp = ui.interact(b, Id::new(("head", i)), Sense::click());
+            button(&p, b, s, false, on == Some(i), resp.hovered());
+            if resp.clicked() {
+                self.by_pad = false;
+                hit = Some(i);
+            }
+            right = b.left() - 12.0;
+        }
+        line(&p, pos2(area.left() + PAD, y), title, 23.0, TEXT, right - area.left() - PAD);
+        hit
+    }
+
+    /// What nobody needs, to be marked.
+    pub(super) fn clean_view(&mut self, ui: &mut Ui, area: Rect, sel: &mut Option<usize>, down: &mut Scroll) {
+        let looking = self.junk.is_none();
+        let all = self.junk.clone().unwrap_or_default();
+        let on = all.iter().filter(|j| j.on);
+        let (n, sum) = (on.clone().count(), on.map(|j| j.bytes).sum::<u64>());
+        let mut what = t("Remove the marked", "Убрать отмеченное").to_owned();
+        if sum > 0 {
+            what += &format!("  ·  {}", human(sum));
+        }
+        let title = t("Not needed", "Ненужное");
+        let press = self.heading(ui, area, title, (n > 0).then_some((what.as_str(), true, sel.is_none() && self.side.is_none())));
+        let rest = Rect::from_min_max(pos2(area.left(), area.top() + 70.0), area.max);
+        let p = ui.painter().with_clip_rect(rest);
+        if looking || all.is_empty() {
+            let s = if looking { t("Looking for what nobody needs…", "Ищу то, что больше никому не нужно…") } else { t("Nothing to remove: all is in use", "Убирать нечего: всё при деле") };
+            let g = lay(&p, s, 19.0, DIM, rest.width() - 2.0 * PAD, 2);
+            p.galley(pos2(rest.center().x - g.size().x / 2.0, rest.top() + rest.height() * 0.3), g, DIM);
+            if looking {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            return;
+        }
+        // Without the button there is only the list.
+        if n == 0 && sel.is_none() {
+            *sel = Some(0);
+        }
+        *sel = sel.map(|s| s.min(all.len() - 1));
+        let h = 66.0;
+        Self::drag(ui, rest, down);
+        let at = sel.unwrap_or(0) as f32 * h;
+        down.show(at, at + h, rest.height() - 12.0);
+        if down.step(all.len() as f32 * h + 12.0 - rest.height(), ui.input(|i| i.stable_dt).min(0.05)) {
+            ui.ctx().request_repaint();
+        }
+        for (i, j) in all.iter().enumerate().skip((down.at / h) as usize) {
+            let y = rest.top() + 4.0 + i as f32 * h - down.at;
+            if y > rest.bottom() {
+                break;
+            }
+            let r = Rect::from_min_size(pos2(rest.left() + PAD, y), vec2(rest.width() - 2.0 * PAD, h - 6.0));
+            let on = *sel == Some(i) && self.side.is_none();
+            let resp = ui.interact(r.intersect(rest), Id::new(("junk", i)), Sense::click());
+            p.rect_filled(r, 10.0, card_fill(on, resp.hovered()));
+            let c = pos2(r.left() + 28.0, r.center().y);
+            if j.on {
+                tick(&p, c, 11.0, accent());
+            } else {
+                p.circle_stroke(c, 10.0, Stroke::new(2.0, DIM));
+            }
+            let x = r.left() + 56.0;
+            let w = r.width() - 56.0 - 190.0;
+            line(&p, pos2(x, r.top() + 20.0), &j.name, 16.5, TEXT, w);
+            line(&p, pos2(x, r.top() + 42.0), &j.note, 14.0, DIM, w);
+            let size = if j.bytes > 0 { human(j.bytes) } else { String::new() };
+            p.text(pos2(r.right() - 84.0, r.center().y), Align2::RIGHT_CENTER, size, FontId::proportional(14.5), TEXT);
+            p.text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, j.source.name(), FontId::proportional(13.0), DIM);
+            if on {
+                focus(&p, r, 10.0);
+            }
+            if resp.clicked() {
+                self.by_pad = false;
+                *sel = Some(i);
+                self.mark(i);
+            }
+        }
+        if press {
+            *sel = None;
+            self.ask_clean();
+        }
     }
 
     pub(super) fn updates_view(&mut self, ui: &mut Ui, area: Rect, sel: &mut Option<usize>, down: &mut Scroll) -> Option<String> {

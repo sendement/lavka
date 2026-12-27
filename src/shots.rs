@@ -153,6 +153,40 @@ fn walk() {
     assert!(h.state().installed_ids().len() >= few);
     snap(&mut h, "09-packages");
     press(&mut h, &[View]);
+    // What nobody needs: only looked at, and the question about it.
+    press(&mut h, &[Home, Up]);
+    h.state_mut().head = h.state().heads().len() - 1;
+    press(&mut h, &[Accept]);
+    assert!(matches!(h.state().view(), View::Clean { .. }));
+    for _ in 0..200 {
+        settle(&mut h, 2);
+        if h.state().junk.is_some() {
+            break;
+        }
+    }
+    let marks = |h: &H| h.state().junk.as_ref().unwrap().iter().filter(|j| j.on).count();
+    for j in h.state().junk.as_ref().unwrap() {
+        println!("{:?} {} {} {}", j.source, j.name, j.on, j.note);
+    }
+    snap(&mut h, "09-clean");
+    if !h.state().junk.as_ref().unwrap().is_empty() {
+        let all = h.state().junk.as_ref().unwrap().len();
+        press(&mut h, &[View]);
+        let one = marks(&h);
+        press(&mut h, &[View]);
+        assert_eq!((one.max(marks(&h)), one.min(marks(&h))), (all, 0), "all and none");
+        if marks(&h) == 0 {
+            press(&mut h, &[View]);
+        }
+        press(&mut h, &[Up, Up, Accept]);
+        assert!(h.state().ask.is_some());
+        while h.state().ask.as_ref().unwrap().wait {
+            settle(&mut h, 2);
+        }
+        snap(&mut h, "09-clean-ask");
+        press(&mut h, &[Back]);
+    }
+    press(&mut h, &[Back]);
     // The panel, by the buttons: from the left edge into it, to a category.
     h.state_mut().to_tab(HOME);
     h.state_mut().tabs[HOME].truncate(1);
@@ -580,6 +614,24 @@ fn nix_look() {
     h.state_mut().to_tab(crate::app::INSTALLED);
     settle(&mut h, 30);
     snap(&mut h, "33-nix-installed");
+    {
+        use crate::clean::Junk;
+        let a = h.state_mut();
+        let of = |id: &str, name: &str, note: &str, bytes, on| Junk { source: Source::Nix, id: id.into(), name: name.into(), note: note.into(), bytes, system: true, on };
+        a.junk = Some(vec![
+            of("41", "Версия системы 41  ·  26.12.2026 18:43", "NixOS 26.11.3221", 0, false),
+            of("40", "Версия системы 40  ·  20.12.2026 18:20", "NixOS 26.11.3107", 0, true),
+            of(crate::nix::REST, "Остатки", "Удалённые и попробованные программы, материалы сборок", 3_000_000_000, true),
+        ]);
+        a.tabs[INSTALLED].push(View::Clean { sel: Some(1), down: Default::default() });
+        // A version cannot go without the leftovers.
+        a.mark(2);
+        assert!(a.junk.iter().flatten().all(|j| !j.on));
+        a.mark(1);
+        assert!(a.junk.as_ref().unwrap()[2].on);
+    }
+    snap(&mut h, "33-nix-clean");
+    h.state_mut().tabs[INSTALLED].truncate(1);
     h.state_mut().to_tab(UPDATES);
     press(&mut h, &[Accept]);
     snap(&mut h, "34-nix-update");
@@ -593,4 +645,55 @@ fn nix_look() {
     press(&mut h, &[Up, Up, Accept]);
     assert!(h.state().ask.is_some());
     snap(&mut h, "36-nix-back");
+}
+
+/// The tidying for real, only in a throwaway virtual machine: everything
+/// that is offered goes. cargo test real_clean -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_clean() {
+    assert!(std::path::Path::new("/etc/lavka-vm").exists(), "only in the virtual machine");
+    crate::i18n::set_ru(true);
+    let mut a = App::new(egui::Context::default());
+    let wait = |a: &mut App, done: &dyn Fn(&App) -> bool| {
+        let t = std::time::Instant::now();
+        let mut last = String::new();
+        while !done(a) {
+            a.pump();
+            if let Some(State::Going(s)) = a.jobs.last().map(|j| &j.state) {
+                let s = format!("{:?} {}", s.stage, s.note.split(':').next().unwrap_or(""));
+                if s != last {
+                    println!("  {s}");
+                    last = s;
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(200), "waited too long");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        println!("{:?}, {:?}", t.elapsed(), a.note.as_ref().map(|n| &n.0));
+    };
+    wait(&mut a, &|a| a.stores.is_some());
+    a.to_tab(INSTALLED);
+    let look = |a: &mut App| {
+        wait(a, &|a| a.junk.is_some());
+        for j in a.junk.as_ref().unwrap() {
+            println!("  [{}] {:?} {} | {} | {}", if j.on { "x" } else { " " }, j.source, j.name, j.note, j.bytes);
+        }
+    };
+    a.press_head(a.heads().len() - 1);
+    look(&mut a);
+    if a.junk.as_ref().unwrap().iter().any(|j| !j.on) {
+        a.mark_all();
+    }
+    a.ask_clean();
+    wait(&mut a, &|a| a.ask.as_ref().is_some_and(|q| !q.wait));
+    println!("{}", a.ask.as_ref().unwrap().text);
+    a.answer(Some(true));
+    assert_eq!(a.tab, WORK);
+    wait(&mut a, &|a| a.idle());
+    println!("{:?}", a.jobs);
+    assert!(a.jobs.iter().all(|j| j.state == State::Done));
+    a.pump();
+    look(&mut a);
+    assert!(!a.junk.as_ref().unwrap().iter().any(|j| j.on), "nothing is left to remove");
 }
