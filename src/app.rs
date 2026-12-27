@@ -15,6 +15,7 @@ use crate::i18n::{self, t};
 use crate::images::Images;
 use crate::input::{Action, Input, PadKind};
 use crate::osk::Osk;
+use crate::shell_keys;
 use crate::pacman::{self, New, Own, Plan};
 use crate::work::{self, Op, Stage, Step};
 use crate::{aur, desktop, flatpak, nix, picks, search};
@@ -75,6 +76,8 @@ pub enum Msg {
     Ended(Vec<u64>, Result<(), String>),
     /// Something to be told besides.
     Hint(String),
+    /// The desktop's keyboard came, or did not.
+    Keys(bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -350,10 +353,14 @@ pub struct App {
     pub query: String,
     pub hits: Vec<String>,
     pub osk: Option<Osk>,
+    /// The desktop's keyboard is asked to type into the field.
+    pub typing: bool,
     pub ask: Option<Ask>,
     pub kind: PadKind,
     /// The last thing used was a gamepad: its hints, its keyboard.
     pub by_pad: bool,
+    /// What is being handled came from the gamepad itself.
+    pressed_pad: bool,
     pub note: Option<(String, Instant)>,
     /// None: still looking.
     pub junk: Option<Vec<Junk>>,
@@ -428,9 +435,11 @@ impl App {
             query: String::new(),
             hits: Vec::new(),
             osk: None,
+            typing: false,
             ask: None,
             kind: PadKind::default(),
             by_pad: false,
+            pressed_pad: false,
             note: None,
             columns: 3,
             junk: None,
@@ -946,7 +955,9 @@ impl App {
                     // Not while another window is in front.
                     if self.ctx.input(|i| i.focused) {
                         self.by_pad = true;
+                        self.pressed_pad = true;
                         self.handle(a);
+                        self.pressed_pad = false;
                     }
                 }
                 Input::Release(_) | Input::Lean(..) => {}
@@ -959,6 +970,13 @@ impl App {
 
     pub fn hear(&mut self, m: Msg) {
         match m {
+            Msg::Keys(true) => {}
+            // The desktop has something else open: then Lavka's own.
+            Msg::Keys(false) => {
+                if std::mem::take(&mut self.typing) && self.in_field() {
+                    self.osk = Some(Osk::new());
+                }
+            }
             Msg::Stores(s) => {
                 self.stores = Some(s);
                 if s.flatpak {
@@ -1654,7 +1672,25 @@ impl App {
         if let View::Search { sel, .. } = self.view_mut() {
             *sel = None;
         }
-        self.osk = self.by_pad.then(Osk::new);
+        self.osk = None;
+        if self.by_pad && shell_keys::there() {
+            self.typing = true;
+            self.bg(|say| say(Msg::Keys(shell_keys::call())));
+        } else if self.by_pad {
+            self.osk = Some(Osk::new());
+        }
+    }
+
+    pub fn in_field(&self) -> bool {
+        self.tab == SEARCH && self.tabs[SEARCH].len() == 1 && self.side.is_none() && matches!(self.view(), View::Search { sel: None, .. })
+    }
+
+    /// The field was left: the desktop's keyboard goes.
+    pub fn typed_out(&mut self) {
+        if self.typing && !self.in_field() {
+            self.typing = false;
+            self.bg(|_| shell_keys::dismiss());
+        }
     }
 
     fn typed(&mut self, before: &str) {
@@ -1672,8 +1708,11 @@ impl App {
         if s.is_empty() || (self.query.is_empty() && s.trim().is_empty()) || self.query.chars().count() > 100 {
             return;
         }
-        self.by_pad = false;
-        self.type_query();
+        // The desktop's keyboard types like a real one.
+        if !(self.typing && self.in_field()) {
+            self.by_pad = false;
+            self.type_query();
+        }
         self.query.push_str(&s);
         self.find();
     }
@@ -1825,6 +1864,7 @@ impl App {
 
     fn walk(&mut self, a: Action) {
         let chosen = self.chosen();
+        let entered = self.typing && !self.pressed_pad;
         let cols = self.columns.max(1);
         // Screens that need to know something else first.
         let shelves = match self.view() {
@@ -1866,6 +1906,12 @@ impl App {
             }
             View::Search { sel, down } => {
                 match (*sel, a) {
+                    // Enter of the desktop's keyboard: done with typing.
+                    (None, Action::Accept) if entered => {
+                        if hits > 0 {
+                            *sel = Some(0);
+                        }
+                    }
                     (None, Action::Accept) => return self.type_query(),
                     (None, Action::Down) if hits > 0 => *sel = Some(0),
                     (None, _) => {}

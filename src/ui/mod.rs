@@ -78,6 +78,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pump();
         self.keys(&ctx);
+        self.typed_out();
         if ctx.input(|i| i.viewport().close_requested()) && !self.may_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -155,7 +156,8 @@ impl App {
                         }
                         _ => continue,
                     };
-                    self.by_pad = false;
+                    // Those of the desktop's keyboard are the gamepad's still.
+                    self.by_pad &= self.typing;
                     self.handle(a);
                 }
                 _ => {}

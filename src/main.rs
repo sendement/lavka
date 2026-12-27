@@ -20,6 +20,7 @@ mod osk;
 mod pacman;
 mod picks;
 mod search;
+mod shell_keys;
 #[cfg(test)]
 mod shots;
 mod ui;
