@@ -1,1 +1,5 @@
-target
+/target
+/result
+/packaging/arch/*
+!/packaging/arch/PKGBUILD
+!/packaging/arch/build.sh

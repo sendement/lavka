@@ -99,7 +99,7 @@ impl App {
                     self.icon(&p, Rect::from_min_size(at, vec2(34.0, 34.0)), id);
                 }
                 let names: Vec<String> = ids.iter().take(4).filter_map(|i| Some(self.pkg(i)?.name.clone())).collect();
-                (format!("{} {n}", t("More:", "Ещё")), names.join(", "))
+                (if crate::i18n::ru() { format!("Ещё {n}") } else { format!("{n} more") }, names.join(", "))
             }
             Cell::All => {
                 icons::icon(&p, pic.center(), 34.0, icons::SHELVES[shelf], bright());

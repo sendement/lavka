@@ -704,3 +704,39 @@ fn real_clean() {
     look(&mut a);
     assert!(!a.junk.as_ref().unwrap().iter().any(|j| j.on), "nothing is left to remove");
 }
+
+/// Pictures for the README, with a made-up list of what is installed:
+/// LAVKA_SHOTS=docs cargo test readme -- --ignored
+#[test]
+#[ignore]
+fn readme() {
+    use crate::app::{Installed, Msg};
+    use crate::catalog::Source;
+    unsafe {
+        std::env::set_var("LAVKA_DRY_RUN", "1");
+        std::env::set_var("LAVKA_NO_GAMEPAD", "1");
+    }
+    crate::i18n::set_ru(false);
+    let mut h: H = Harness::builder().with_size([1280.0, 800.0]).with_step_dt(0.05).wgpu().build_eframe(|cc| {
+        crate::fonts::install(&cc.egui_ctx);
+        App::new(cc.egui_ctx.clone())
+    });
+    while h.state().cat.is_none() || h.state().checking > 0 || h.state().installed.len() < 2 || h.state().aur.is_none() {
+        settle(&mut h, 5);
+    }
+    settle(&mut h, 40);
+    let a = h.state_mut();
+    let own = |names: &[&str]| names.iter().map(|n| (n.to_string(), Installed { chosen: true, system: true, version: "1.0".into(), ..Default::default() })).collect();
+    a.hear(Msg::Installed(Source::Pacman, own(&["steam", "firefox", "vlc"])));
+    a.hear(Msg::Installed(Source::Flatpak, own(&["com.usebottles.bottles"])));
+    a.hear(Msg::Updates(Some(vec![])));
+    a.hear(Msg::News(Some(vec![])));
+    a.hear(Msg::AurNews(vec![]));
+    a.by_pad = true;
+    a.note = None;
+    snap(&mut h, "home");
+    let id = h.state().shelves[4].iter().find(|i| i.contains("krita") || i.contains("kdenlive") || i.contains("obs")).cloned().unwrap_or_else(|| h.state().shelves[4][0].clone());
+    h.state_mut().open(&id);
+    settle(&mut h, 120);
+    snap(&mut h, "page");
+}
