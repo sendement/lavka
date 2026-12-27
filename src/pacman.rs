@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::boot;
 use crate::i18n::t;
 use crate::work::{Op, Stage, Step, bare, dry, on_terminal, pretend};
 
@@ -270,7 +271,7 @@ pub fn run(op: Op, names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), S
         }
         Op::System => &["-Syu", "--noconfirm"],
         // Of one alone Arch may break.
-        Op::Back | Op::Try | Op::Clean => return Err(String::new()),
+        Op::Back | Op::Try | Op::Clean | Op::Mend => return Err(String::new()),
         Op::Update => return Err(t("It is updated with the system", "Обновляется вместе с системой").into()),
     };
     root(what, if op == Op::System { &[] } else { names }, tell)
@@ -280,7 +281,15 @@ pub fn run(op: Op, names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), S
 /// `what`: ends with "--" where names or files follow.
 pub fn root(what: &[&str], names: &[String], tell: &mut dyn FnMut(Step)) -> Result<(), String> {
     let mut c = Command::new("pkexec");
-    c.args(["--disable-internal-agent", "/usr/bin/pacman"]).args(what).args(names).env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C");
+    c.arg("--disable-internal-agent");
+    // pkexec lets no variables through.
+    // What is removed makes room itself.
+    let dir = boot::elsewhere().or_else(|e| if what[0] == "-Rs" { Ok(Some(boot::DISK)) } else { Err(e) })?;
+    if let Some(d) = dir {
+        c.args(["/usr/bin/env", &format!("TMPDIR={d}")]);
+    }
+    let from = boot::mark();
+    c.arg("/usr/bin/pacman").args(what).args(names).env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C");
     // Beside the bar of all there are bars of each: those are not told.
     let mut all = false;
     let mut calm = |s: Step| {
@@ -290,17 +299,23 @@ pub fn root(what: &[&str], names: &[String], tell: &mut dyn FnMut(Step)) -> Resu
         }
     };
     let e = on_terminal(c, progress, &mut calm)?;
+    // However it ended: it may have been after the images.
+    boot::check(from, &e.said);
     if e.ok {
         return Ok(());
     }
     if e.stopped {
         return Err(t("Stopped", "Остановлено").into());
     }
-    // pkexec's own: 126 when the window was closed, 127 when it may not ask.
-    match e.code {
-        Some(126) => Err(t("The password was not given", "Пароль не введён").into()),
-        Some(127) => Err(t("Not allowed, or there is no window to ask for the password", "Нет разрешения или нет окна, чтобы спросить пароль").into()),
-        _ => Err(plainly(&e.said)),
+    Err(refused(e.code).unwrap_or_else(|| plainly(&e.said)))
+}
+
+/// pkexec's own: 126 when the window was closed, 127 when it may not ask.
+pub fn refused(code: Option<i32>) -> Option<String> {
+    match code {
+        Some(126) => Some(t("The password was not given", "Пароль не введён").into()),
+        Some(127) => Some(t("Not allowed, or there is no window to ask for the password", "Нет разрешения или нет окна, чтобы спросить пароль").into()),
+        _ => None,
     }
 }
 

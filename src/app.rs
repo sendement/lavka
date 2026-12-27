@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use crate::clean::{self, Junk};
+use crate::boot;
 use crate::catalog::{self, Art, Catalog, Offer, Pkg, Source};
 use crate::config::{self, Config};
 use crate::i18n::{self, t};
@@ -103,6 +104,8 @@ impl Job {
 pub const SYSTEM: &str = "system";
 /// "clean/pacman": the tidying of a store.
 pub const CLEAN: &str = "clean/";
+/// The boot images.
+pub const BOOT: &str = "boot";
 
 /// Of pacman's a few go in one: one password, one transaction.
 struct Order {
@@ -536,7 +539,29 @@ impl App {
     }
 
     /// Flatpak is there, but nothing to take by it. Asked once a month.
+    /// The computer may not start again: said until it is mended.
+    pub fn offer_mend(&mut self) {
+        let Some(space) = boot::broken() else { return };
+        let mut text = String::new();
+        if space {
+            text += t("There was no room in /tmp while they were put together. ", "Пока он собирался, в /tmp кончилось место. ");
+        }
+        text += t("After a restart the computer may not start.", "После перезагрузки компьютер может не запуститься.");
+        let can = boot::can_mend();
+        text += if can {
+            t("\nBuild them anew now? It takes about a minute and asks for the password.", "\nПересобрать сейчас? Это около минуты, понадобится пароль.")
+        } else {
+            t("\nBuild the initramfs anew with your system's own tool before you restart.", "\nДо перезагрузки пересоберите initramfs средствами вашей системы.")
+        };
+        let then = vec![Want { id: BOOT.into(), source: Source::Pacman, op: Op::Mend }];
+        let n = self.number();
+        self.ask = Some(Ask { n, title: t("The boot images came out broken", "Загрузочный образ собрался с ошибками").into(), text, yes: t("Build anew", "Пересобрать"), on_yes: can, wait: false, no: !can, warn: t("Do not restart or switch off before that.", "До этого не перезагружайте и не выключайте.").into(), then, flathub: false, disk: None });
+    }
+
     fn offer_flathub(&mut self) {
+        if self.ask.is_some() {
+            return;
+        }
         let Some(f) = crate::images::cache_root().map(|d| d.join("flathub-asked")) else { return };
         let asked = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
         if asked.is_some_and(|t| t < Duration::from_secs(30 * 24 * 3600)) {
@@ -562,6 +587,9 @@ impl App {
     pub fn name(&self, id: &str) -> String {
         if id == SYSTEM {
             return t("System update", "Обновление системы").into();
+        }
+        if id == BOOT {
+            return t("Boot images", "Загрузочный образ").into();
         }
         if let Some(s) = id.strip_prefix(CLEAN) {
             return format!("{}: {s}", t("Not needed", "Ненужное"));
@@ -937,6 +965,7 @@ impl App {
                     self.read_installed(Source::Flatpak);
                 }
                 if s.pacman {
+                    self.offer_mend();
                     self.read_installed(Source::Pacman);
                     if self.cfg.aur {
                         self.read_aur();
@@ -1039,6 +1068,9 @@ impl App {
         let jobs: Vec<Job> = self.jobs.iter().filter(|j| all.contains(&j.n)).cloned().collect();
         let Some(first) = jobs.first().cloned() else { return };
         let names = jobs.iter().map(|j| self.name(&j.id)).collect::<Vec<_>>().join(", ");
+        // Pacman ends well even when the computer will not start afterwards.
+        let ill = !work::dry() && matches!(first.source, Source::Pacman | Source::Aur) && boot::broken().is_some();
+        let r = if ill && first.op != Op::Mend { r.and(Err(t("The packages are in, but the boot images came out broken: do not restart", "Пакеты встали, но загрузочный образ собрался с ошибками: не перезагружайте").into())) } else { r };
         for n in all {
             self.set(n, r.clone().map_or_else(State::Failed, |_| State::Done));
         }
@@ -1060,6 +1092,7 @@ impl App {
                     Op::Install => format!("{}: {names}", t("Installed", "Установлено")),
                     Op::Update => format!("{}: {names}", t("Updated", "Обновлено")),
                     Op::Remove => format!("{}: {names}", t("Removed", "Удалено")),
+                    Op::Mend => t("The boot images are whole, the computer can be restarted", "Загрузочный образ собран, можно перезагружать").into(),
                     Op::Clean => t("What was not needed is gone", "Ненужное убрано").into(),
                     Op::Back => t("Programs are as they were before", "Программы как были до этого").into(),
                     Op::Try => format!("{}: {names}", t("Starting without installing", "Запускаю без установки")),
@@ -1079,6 +1112,10 @@ impl App {
                 }
                 self.say(format!("{names}: {e}"))
             }
+        }
+        if ill {
+            self.offer_mend();
+            self.check_updates();
         }
         if !work::dry() {
             self.read_installed(if first.source == Source::Aur { Source::Pacman } else { first.source });
@@ -1209,7 +1246,7 @@ impl App {
                 packs.push(Order { jobs: vec![n], source: w.source, op: w.op, what, review: None });
                 continue;
             }
-            let what = if matches!(w.op, Op::System | Op::Back) {
+            let what = if matches!(w.op, Op::System | Op::Back | Op::Mend) {
                 None
             } else {
                 let Some(o) = self.pkg(&w.id).and_then(|p| p.offer(w.source).cloned()) else { continue };
@@ -1380,6 +1417,9 @@ impl App {
 
     /// Everything with something newer: the system whole, Flatpak's.
     pub fn ask_updates(&mut self) {
+        if boot::broken().is_some() {
+            return self.offer_mend();
+        }
         if self.newer() == 0 {
             return self.check_updates();
         }
@@ -1713,7 +1753,7 @@ impl App {
                 }
                 None => {}
             }
-            let clean = q.then.iter().any(|w| w.op == Op::Clean);
+            let clean = q.then.iter().any(|w| matches!(w.op, Op::Clean | Op::Mend));
             self.go(q.then);
             if self.tab == BASKET || self.tab == UPDATES || clean {
                 self.see_work();
@@ -2094,6 +2134,7 @@ fn work(todo: Receiver<Order>, tx: Sender<Msg>, ctx: egui::Context) {
         let mut tell = |s| say(Msg::Step(o.jobs.clone(), s));
         let mut hint = None;
         let r = match o.source {
+            _ if o.op == Op::Mend => boot::mend(&mut tell),
             _ if o.op == Op::Clean => clean::run(o.source, &o.what, &mut tell).map(|word| hint = word),
             Source::Pacman => {
                 let names: Vec<String> = o.what.iter().map(|w| w.0.clone()).collect();

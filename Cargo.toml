@@ -1,6 +1,6 @@
 [package]
 name = "lavka"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Gamepad-first software store for Linux: pacman, AUR, Flatpak and Nix in one window"

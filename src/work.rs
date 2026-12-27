@@ -21,6 +21,8 @@ pub enum Op {
     Try,
     /// What nobody needs any more.
     Clean,
+    /// The boot images anew, after they came out broken.
+    Mend,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

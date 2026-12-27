@@ -11,7 +11,7 @@ mod side;
 
 use egui::{Color32, FontId, Id, Painter, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
-use crate::app::{App, BASKET, CLEAN, Head, Job, Line, SEARCH, SYSTEM, Scroll, State, View, WORK};
+use crate::app::{App, BASKET, BOOT, CLEAN, Head, Job, Line, SEARCH, SYSTEM, Scroll, State, View, WORK};
 use crate::catalog::Source;
 use crate::i18n::{programs, t};
 use crate::input::Action;
@@ -513,6 +513,7 @@ impl App {
                     Op::Remove => t("Removing", "Удаляю"),
                     Op::Back => t("Undoing", "Возвращаю"),
                     Op::Clean => t("Tidying up", "Убираю"),
+                    Op::Mend => t("Building", "Собираю"),
                     Op::Try => t("Getting ready", "Подготовка"),
                 };
                 let mut out = what.to_owned();
@@ -530,6 +531,7 @@ impl App {
             State::Done => match j.op {
                 Op::Install => t("Installed", "Установлено"),
                 Op::Update | Op::System => t("Updated", "Обновлено"),
+                Op::Mend => t("Built", "Собрано"),
                 Op::Remove | Op::Clean => t("Removed", "Удалено"),
                 Op::Back => t("As it was", "Возвращено"),
                 Op::Try => t("Started without installing", "Запущено без установки"),
@@ -808,7 +810,7 @@ impl App {
         let p = ui.painter().clone();
         p.rect_filled(r, 10.0, card_fill(on, resp.hovered()));
         let at = Rect::from_min_size(r.min + vec2(14.0, 11.0), vec2(50.0, 50.0));
-        if id == SYSTEM {
+        if id == SYSTEM || id == BOOT {
             letter(&p, at, "↻", id)
         } else if id.starts_with(CLEAN) {
             icons::icon(&p, at.center(), 28.0, icons::Ic::Clean, bright())

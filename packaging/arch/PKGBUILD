@@ -1,6 +1,6 @@
 # Maintainer: Sendem <18467008+sendement@users.noreply.github.com>
 pkgname=lavka
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Gamepad-first software store: pacman, AUR and Flatpak in one window"
 arch=('x86_64')

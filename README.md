@@ -24,6 +24,7 @@ NixOS support is in the code and being tried out; it isn't announced yet.
 - installs, updates and removes, one by one or as a basket; shows what goes and can be stopped
 - where a program is in a few stores, you choose which one it comes from
 - **pacman**: only the whole system is updated, never one package alone. Before a removal it is shown what goes along; what the system can't do without isn't removed
+- after an update it is checked that the boot images came out whole; if not, you are told before you restart, and they can be built anew
 - **AUR**: the build script is shown before anything is run, on an update what changed in it; lines worth a look are marked. It is built by `makepkg` from exactly what was shown
 - **Flatpak**: Flathub is connected for you alone, so no password is asked
 - "Remove what is not needed": packages and runtimes left behind, as a list to mark. What may be of use by itself isn't marked

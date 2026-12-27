@@ -137,7 +137,7 @@ pub fn run(op: Op, remote: &str, id: &str, system: bool, tell: &mut dyn FnMut(St
     match op {
         Op::Install => on_terminal(&["install", "-y", place, remote, id], tell),
         Op::Update => on_terminal(&["update", "-y", place, id], tell),
-        Op::System | Op::Back | Op::Try | Op::Clean => Err(String::new()),
+        Op::System | Op::Back | Op::Try | Op::Clean | Op::Mend => Err(String::new()),
         Op::Remove => on_terminal(&["uninstall", "-y", place, id], tell),
     }
 }

@@ -153,6 +153,20 @@ fn walk() {
     assert!(h.state().installed_ids().len() >= few);
     snap(&mut h, "09-packages");
     press(&mut h, &[View]);
+    // Broken boot images are told of at once, and before the next update.
+    if h.state().stores.is_some_and(|s| s.pacman) {
+        let f = crate::images::cache_root().unwrap().join("boot-broken");
+        let start = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        std::fs::write(&f, format!("{} space", start.trim())).unwrap();
+        h.state_mut().ask_updates();
+        assert!(h.state().ask.as_ref().is_some_and(|q| q.on_yes));
+        snap(&mut h, "09-boot-broken");
+        press(&mut h, &[Back]);
+        // One of an earlier start: the computer has started since.
+        std::fs::write(&f, "another space").unwrap();
+        assert_eq!(crate::boot::broken(), None);
+        std::fs::remove_file(&f).unwrap();
+    }
     // What nobody needs: only looked at, and the question about it.
     press(&mut h, &[Home, Up]);
     h.state_mut().head = h.state().heads().len() - 1;
@@ -739,4 +753,42 @@ fn readme() {
     h.state_mut().open(&id);
     settle(&mut h, 120);
     snap(&mut h, "page");
+}
+
+/// The system's own update with too little room in /tmp, only in a throwaway
+/// virtual machine: cargo test real_boot -- --ignored --nocapture
+#[test]
+#[ignore]
+fn real_boot() {
+    assert!(std::path::Path::new("/etc/lavka-vm").exists(), "only in the virtual machine");
+    crate::i18n::set_ru(true);
+    let mut a = App::new(egui::Context::default());
+    let wait = |a: &mut App, done: &dyn Fn(&App) -> bool| {
+        let t = std::time::Instant::now();
+        while !done(a) {
+            a.pump();
+            assert!(t.elapsed() < Duration::from_secs(500), "waited too long");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("{:?}, {:?}", t.elapsed(), a.note.as_ref().map(|n| &n.0));
+    };
+    let asked = |a: &App| println!("ASK {:?}", a.ask.as_ref().map(|q| (&q.title, &q.text, &q.warn)));
+    wait(&mut a, &|a| a.stores.is_some() && a.cat.is_some() && a.checking == 0 && !a.news.is_empty());
+    println!("{} newer", a.news.len());
+    a.ask = None;
+    a.ask_updates();
+    asked(&a);
+    a.answer(Some(true));
+    wait(&mut a, &|a| a.idle() && !a.jobs.is_empty());
+    println!("{:?}", a.jobs.last().map(|j| (&j.id, &j.state)));
+    if a.ask.is_some() {
+        asked(&a);
+        // Another start of Lavka asks the same.
+        let mut b = App::new(egui::Context::default());
+        wait(&mut b, &|a| a.ask.is_some());
+        a.answer(Some(true));
+        wait(&mut a, &|a| a.idle());
+        println!("{:?}", a.jobs.last().map(|j| (&j.id, &j.state)));
+    }
+    println!("broken: {:?}", crate::boot::broken());
 }

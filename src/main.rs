@@ -2,6 +2,7 @@
 
 mod app;
 mod aur;
+mod boot;
 mod catalog;
 mod clean;
 mod config;

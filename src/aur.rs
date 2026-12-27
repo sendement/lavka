@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::boot::{ROOM, ran_out, short, space};
 use crate::catalog::{Offer, Pkg, Source};
 use crate::i18n::t;
 use crate::pacman::{self, New, is_name};
@@ -192,34 +193,10 @@ pub struct Review {
     pub on_disk: bool,
 }
 
-/// Less than this in /tmp, and a build may well fail.
-const ROOM: u64 = 2_000_000_000;
-
-/// Free, and in all.
-fn space(d: &Path) -> Option<(u64, u64)> {
-    let d = std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).ok()?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(d.as_ptr(), &mut s) } == 0).then(|| (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
-}
-
-fn quota(mounts: &str, dir: &Path) -> bool {
-    mounts.lines().map(|l| l.split(' ').collect::<Vec<_>>()).any(|l| l.len() > 3 && Path::new(l[1]) == dir && l[2] == "tmpfs" && l[3].split(',').any(|o| o.starts_with("usrquota")))
-}
-
-fn ran_out(said: &str) -> bool {
-    ["No space left", "Disk quota exceeded"].iter().any(|k| said.contains(k))
-}
-
 /// How little is left for temporary files, when the disk has more.
 pub fn tight() -> Option<u64> {
-    let dir = std::env::temp_dir();
-    let (mut here, all) = space(&dir)?;
-    // systemd leaves a fifth of it to the others, and that looks free.
-    if std::fs::read_to_string("/proc/self/mounts").is_ok_and(|m| quota(&m, &dir)) {
-        here = here.saturating_sub(all / 5);
-    }
-    // Where memory is small /tmp is never large: not to ask each time.
-    (here < ROOM.min(all / 2) && space(&crate::images::cache_root()?)?.0 > ROOM).then_some(here)
+    let here = short(&std::env::temp_dir())?;
+    (space(&crate::images::cache_root()?)?.0 > ROOM).then_some(here)
 }
 
 /// What a build says that ran out of /tmp: the disk can be offered then.
@@ -626,13 +603,6 @@ pub mod tests {
             println!("on disk {on_disk}: {:?}", build(&b, on_disk, &mut |s| println!("  {s}")));
         }
         assert!(!root().unwrap().join("tmp").exists());
-    }
-
-    #[test]
-    fn a_fifth_for_the_others() {
-        let m = "tmpfs /tmp tmpfs rw,nosuid,huge=advise,usrquota 0 0\ntmpfs /run tmpfs rw 0 0\n";
-        assert!(quota(m, Path::new("/tmp")) && !quota(m, Path::new("/run")) && !quota(m, Path::new("/var/tmp")));
-        assert!(ran_out("as: x.o: Disk quota exceeded") && !ran_out("error: x"));
     }
 
     #[test]
