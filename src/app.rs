@@ -235,6 +235,15 @@ pub struct Ask {
     then: Vec<Want>,
     /// It is about connecting Flathub.
     flathub: bool,
+    /// It is about where a build keeps its temporary files.
+    disk: Option<Disk>,
+}
+
+enum Disk {
+    /// What has been read just now.
+    First,
+    /// What ran out of room.
+    Again(Vec<Want>, Arc<aur::Review>),
 }
 
 /// A button over the installed.
@@ -308,6 +317,8 @@ pub struct App {
     /// Those from the AUR with something newer.
     pub aur_news: Vec<New>,
     pub reading: Option<Reading>,
+    /// What was last sent to be built, to be tried once more.
+    built: Option<(Vec<Want>, Arc<aur::Review>)>,
     /// Packages too, not only programs.
     pub all: bool,
     /// The store chosen on a program's page.
@@ -386,6 +397,7 @@ impl App {
             aur: None,
             aur_news: Vec::new(),
             reading: None,
+            built: None,
             all: false,
             picked: HashMap::new(),
             own: Vec::new(),
@@ -537,7 +549,7 @@ impl App {
             "It has three thousand programs more. Lavka will connect it for you alone, without a password, and download its list.",
             "Там ещё около трёх тысяч программ. Lavka подключит его только для вас, без пароля, и скачает список.",
         );
-        self.ask = Some(Ask { n, title: t("Connect Flathub?", "Подключить Flathub?").into(), text: text.into(), yes: t("Connect", "Подключить"), on_yes: true, wait: false, no: false, warn: String::new(), then: vec![], flathub: true });
+        self.ask = Some(Ask { n, title: t("Connect Flathub?", "Подключить Flathub?").into(), text: text.into(), yes: t("Connect", "Подключить"), on_yes: true, wait: false, no: false, warn: String::new(), then: vec![], flathub: true, disk: None });
     }
 
     // ------------------------------------------------------ what is known
@@ -1056,7 +1068,17 @@ impl App {
                     Op::System => t("The system is updated", "Система обновлена").into(),
                 });
             }
-            Err(e) => self.say(format!("{names}: {e}")),
+            Err(e) => {
+                if first.source == Source::Aur
+                    && e == aur::no_room()
+                    && self.ask.is_none()
+                    && let Some((wants, r)) = self.built.take()
+                {
+                    let text = format!("{names}: {}. {}", t("/tmp ran out of room in the middle of the build", "посреди сборки в /tmp кончилось место"), t("Build it again with temporary files on the disk? They are erased afterwards.", "Собрать заново с временными файлами на диске? Потом они удалятся."));
+                    self.offer_disk(text, Disk::Again(wants, r));
+                }
+                self.say(format!("{names}: {e}"))
+            }
         }
         if !work::dry() {
             self.read_installed(if first.source == Source::Aur { Source::Pacman } else { first.source });
@@ -1249,7 +1271,27 @@ impl App {
 
     /// Read, and agreed to.
     pub fn build(&mut self) {
+        if let Some(left) = aur::tight().filter(|_| !work::dry() && matches!(&self.reading, Some(Reading { got: Some(Ok(_)), .. }))) {
+            let text = format!("{} {}. {}", t("/tmp, where builds keep temporary files, has only", "В /tmp, где сборка держит временные файлы, свободно всего"), human(left), t("They can go on the disk this time; they are erased after the build.", "В этот раз их можно положить на диск, после сборки они удалятся."));
+            return self.offer_disk(text, Disk::First);
+        }
+        self.build_there(false);
+    }
+
+    fn offer_disk(&mut self, text: String, disk: Disk) {
+        let n = self.number();
+        self.ask = Some(Ask { n, title: t("Build on the disk?", "Собрать на диске?").into(), text, yes: t("On the disk", "На диске"), on_yes: true, wait: false, no: false, warn: String::new(), then: vec![], flathub: false, disk: Some(disk) });
+    }
+
+    fn build_there(&mut self, on_disk: bool) {
         let Some(Reading { wants, got: Some(Ok(r)), .. }) = self.reading.take_if(|x| matches!(x.got, Some(Ok(_)))) else { return };
+        let r = if on_disk { Arc::new(aur::Review { on_disk, ..(*r).clone() }) } else { r };
+        self.order_build(wants, r);
+        self.back();
+    }
+
+    fn order_build(&mut self, wants: Vec<Want>, r: Arc<aur::Review>) {
+        self.built = Some((wants.clone(), r.clone()));
         let mut jobs = Vec::new();
         for w in wants {
             self.basket.retain(|b| b.id != w.id);
@@ -1258,7 +1300,6 @@ impl App {
             self.jobs.push(Job { n, id: w.id, source: Source::Aur, op: w.op, state: State::Waiting });
         }
         let _ = self.orders.send(Order { jobs, source: Source::Aur, op: Op::Install, what: vec![], review: Some(r) });
-        self.back();
     }
 
     fn want(&self, id: &str, op: Op) -> Option<Want> {
@@ -1311,7 +1352,7 @@ impl App {
         if wait {
             self.bg(move |say| say(Msg::Plan(n, pacman::plan(&names))));
         }
-        self.ask = Some(Ask { n, title, text, yes: t("Remove", "Удалить"), on_yes: false, wait, no: false, warn: String::new(), then, flathub: false });
+        self.ask = Some(Ask { n, title, text, yes: t("Remove", "Удалить"), on_yes: false, wait, no: false, warn: String::new(), then, flathub: false, disk: None });
     }
 
     fn planned(&mut self, n: u64, r: Result<Plan, String>) {
@@ -1365,7 +1406,7 @@ impl App {
         }
         text += t("\nDo not switch the computer off while it goes on.", "\nНе выключайте компьютер, пока оно идёт.");
         let n = self.number();
-        self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
+        self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false, disk: None });
     }
 
     /// NixOS: the whole system goes to the channel's newest.
@@ -1380,7 +1421,7 @@ impl App {
             "\nВся система соберётся заново из своего канала, со всем, что названо в ваших настройках. Не соберётся — ничего не изменится; прежняя версия останется в меню загрузки.",
         );
         let n = self.number();
-        self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
+        self.ask = Some(Ask { n, title: t("Update everything?", "Обновить всё?").into(), text, yes: t("Update", "Обновить"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false, disk: None });
     }
 
     /// Lavka's file is not named in the user's configuration, and that one
@@ -1388,7 +1429,7 @@ impl App {
     pub fn ask_to_join(&mut self) {
         let n = self.number();
         let text = format!("{}\n\n{}", t("Lavka keeps its programs in a file of its own and does not touch yours, so one line is needed from you.", "Lavka держит свои программы в отдельном файле и ваши не трогает, поэтому нужна одна строчка от вас."), nix::how_to_join());
-        self.ask = Some(Ask { n, title: t("One line, once", "Одна строчка, один раз").into(), text, yes: "", on_yes: false, wait: false, no: true, warn: String::new(), then: vec![], flathub: false });
+        self.ask = Some(Ask { n, title: t("One line, once", "Одна строчка, один раз").into(), text, yes: "", on_yes: false, wait: false, no: true, warn: String::new(), then: vec![], flathub: false, disk: None });
     }
 
     /// NixOS: the programs as before the last change.
@@ -1404,7 +1445,7 @@ impl App {
         }
         let then = vec![Want { id: SYSTEM.into(), source: Source::Nix, op: Op::Back }];
         let n = self.number();
-        self.ask = Some(Ask { n, title: t("Undo the last change?", "Отменить последнее изменение?").into(), text: text.join("\n"), yes: t("Undo", "Вернуть"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false });
+        self.ask = Some(Ask { n, title: t("Undo the last change?", "Отменить последнее изменение?").into(), text: text.join("\n"), yes: t("Undo", "Вернуть"), on_yes: false, wait: false, no: false, warn: String::new(), then, flathub: false, disk: None });
     }
 
     /// Buttons over the installed.
@@ -1473,7 +1514,7 @@ impl App {
         }
         let n = self.number();
         self.bg(move |say| say(Msg::Plan(n, clean::plan(&all))));
-        self.ask = Some(Ask { n, title: t("Remove the marked?", "Убрать отмеченное?").into(), text: text.join("\n"), yes: t("Remove", "Убрать"), on_yes: false, wait: true, no: false, warn: String::new(), then, flathub: false });
+        self.ask = Some(Ask { n, title: t("Remove the marked?", "Убрать отмеченное?").into(), text: text.join("\n"), yes: t("Remove", "Убрать"), on_yes: false, wait: true, no: false, warn: String::new(), then, flathub: false, disk: None });
     }
 
     pub fn press(&mut self, id: &str, what: Do) {
@@ -1663,6 +1704,14 @@ impl App {
         {
             if q.flathub {
                 return self.fetch();
+            }
+            match q.disk {
+                Some(Disk::First) => return self.build_there(true),
+                Some(Disk::Again(wants, r)) => {
+                    self.order_build(wants, Arc::new(aur::rest_on_disk(&r)));
+                    return self.see_work();
+                }
+                None => {}
             }
             let clean = q.then.iter().any(|w| w.op == Op::Clean);
             self.go(q.then);

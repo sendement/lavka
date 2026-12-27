@@ -463,7 +463,14 @@ fn real_aur() {
         }
         a.handle(Right);
         a.handle(Accept);
-        wait(&mut a, "build", &|a| a.idle());
+        // Little room in /tmp: asked before, or after it ran out.
+        for _ in 0..2 {
+            if let Some(q) = &a.ask {
+                println!("{} {}", q.title, q.text);
+                a.handle(Accept);
+            }
+            wait(&mut a, "build", &|a| a.idle());
+        }
         let j = a.jobs.last().unwrap().clone();
         println!("{:?}", j.state);
         if j.state == State::Done {

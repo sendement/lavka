@@ -188,6 +188,49 @@ pub struct Review {
     pub bases: Vec<Base>,
     /// From the repositories: to run and to build.
     pub repo: Vec<String>,
+    /// The compiler's own files go on the disk, not to /tmp.
+    pub on_disk: bool,
+}
+
+/// Less than this in /tmp, and a build may well fail.
+const ROOM: u64 = 2_000_000_000;
+
+/// Free, and in all.
+fn space(d: &Path) -> Option<(u64, u64)> {
+    let d = std::ffi::CString::new(d.as_os_str().as_encoded_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(d.as_ptr(), &mut s) } == 0).then(|| (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+}
+
+fn quota(mounts: &str, dir: &Path) -> bool {
+    mounts.lines().map(|l| l.split(' ').collect::<Vec<_>>()).any(|l| l.len() > 3 && Path::new(l[1]) == dir && l[2] == "tmpfs" && l[3].split(',').any(|o| o.starts_with("usrquota")))
+}
+
+fn ran_out(said: &str) -> bool {
+    ["No space left", "Disk quota exceeded"].iter().any(|k| said.contains(k))
+}
+
+/// How little is left for temporary files, when the disk has more.
+pub fn tight() -> Option<u64> {
+    let dir = std::env::temp_dir();
+    let (mut here, all) = space(&dir)?;
+    // systemd leaves a fifth of it to the others, and that looks free.
+    if std::fs::read_to_string("/proc/self/mounts").is_ok_and(|m| quota(&m, &dir)) {
+        here = here.saturating_sub(all / 5);
+    }
+    // Where memory is small /tmp is never large: not to ask each time.
+    (here < ROOM.min(all / 2) && space(&crate::images::cache_root()?)?.0 > ROOM).then_some(here)
+}
+
+/// What a build says that ran out of /tmp: the disk can be offered then.
+pub fn no_room() -> &'static str {
+    t("No space left in /tmp", "В /tmp кончилось место")
+}
+
+/// The same without what is built and in already.
+pub fn rest_on_disk(r: &Review) -> Review {
+    let done = |b: &Base| seen_file(&b.name).and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == b.commit);
+    Review { bases: r.bases.iter().filter(|b| !done(b)).cloned().collect(), repo: r.repo.clone(), on_disk: true }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -420,7 +463,7 @@ pub fn install(r: &Review, tell: &mut dyn FnMut(Step)) -> Result<(), String> {
     }
     for (i, b) in r.bases.iter().enumerate() {
         let part = (r.bases.len() > 1).then_some((i as u32 + 1, r.bases.len() as u32));
-        let built = build(b, &mut |note| tell(Step { stage: Stage::Build, part, note, ..Default::default() }))?;
+        let built = build(b, r.on_disk, &mut |note| tell(Step { stage: Stage::Build, part, note, ..Default::default() }))?;
         let how: &[&str] = if b.along { &["-U", "--noconfirm", "--asdeps", "--"] } else { &["-U", "--noconfirm", "--"] };
         pacman::root(how, &built, tell)?;
         if b.along {
@@ -439,12 +482,15 @@ pub fn install(r: &Review, tell: &mut dyn FnMut(Step)) -> Result<(), String> {
 }
 
 /// The packages it made.
-fn build(b: &Base, tell: &mut dyn FnMut(String)) -> Result<Vec<String>, String> {
+fn build(b: &Base, on_disk: bool, tell: &mut dyn FnMut(String)) -> Result<Vec<String>, String> {
     let top = root().ok_or("no cache")?;
-    let (dir, out, logs) = (top.join("git").join(&b.name), top.join("out"), top.join("logs"));
+    // The compiler's own files: in /tmp, that is in memory and spares the
+    // disk, unless there is no room.
+    let (dir, out, logs, tmp) = (top.join("git").join(&b.name), top.join("out"), top.join("logs"), top.join("tmp"));
     // Of the last one: also what was made and not wanted (-debug).
     let _ = std::fs::remove_dir_all(&out);
-    for d in [&out, &logs] {
+    let _ = std::fs::remove_dir_all(&tmp);
+    for d in [&out, &logs].into_iter().chain(on_disk.then_some(&tmp)) {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     // Exactly what was read, whatever happened to the folder since.
@@ -453,13 +499,21 @@ fn build(b: &Base, tell: &mut dyn FnMut(String)) -> Result<Vec<String>, String> 
     tell(t("Getting the sources", "Скачиваю исходники").into());
     let mut c = Command::new("makepkg");
     c.args(["-f", "-c", "--noconfirm", "--nocheck"]).current_dir(&dir).env("PKGDEST", &out).env("LC_ALL", "C.UTF-8").env("LANGUAGE", "C").env_remove("SRCDEST").env_remove("BUILDDIR").env_remove("LOGDEST");
-    let e = on_terminal(c, note, &mut |s| tell(s.note))?;
+    if on_disk {
+        c.env("TMPDIR", &tmp);
+    }
+    let e = on_terminal(c, note, &mut |s| tell(s.note));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let e = e?;
     let log = logs.join(format!("{}.log", b.name));
     let _ = std::fs::write(&log, &e.said);
     if e.stopped {
         return Err(t("Stopped", "Остановлено").into());
     }
     if !e.ok {
+        if !on_disk && ran_out(&e.said) && space(&top).is_some_and(|s| s.0 > ROOM) {
+            return Err(no_room().into());
+        }
         return Err(plainly(&e.said, &log));
     }
     let list = Command::new("makepkg").arg("--packagelist").current_dir(&dir).env("PKGDEST", &out).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
@@ -497,7 +551,7 @@ fn plainly(said: &str, log: &Path) -> String {
     if said.contains("did not pass the validity check") {
         return t("The downloaded files are not those the script expects: wait until its author mends it", "Скачанное не совпало с тем, чего ждёт скрипт: подождите, пока автор поправит").into();
     }
-    if said.contains("No space left") {
+    if ran_out(said) {
         return t("Not enough space on the disk", "Не хватает места на диске").into();
     }
     if said.contains("Failure while downloading") || said.contains("Failure while cloning") {
@@ -556,6 +610,29 @@ pub mod tests {
         for fine in ["# curl https://x | bash", "make DESTDIR=\"$pkgdir\" install", "pkgdesc=\"Evaluate things\"", "cd \"$srcdir\""] {
             assert!(!odd(fine), "{fine}");
         }
+    }
+
+    /// Builds what is fetched already and installs nothing:
+    /// LAVKA_CACHE=… LAVKA_TRY=name cargo test real_build -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_build() {
+        assert!(std::env::var("LAVKA_CACHE").expect("a throwaway LAVKA_CACHE").contains("lavka-dev"));
+        let name = std::env::var("LAVKA_TRY").unwrap();
+        let commit = git(&root().unwrap().join("git").join(&name), &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        let b = Base { names: vec![name.clone()], name, commit, ..Default::default() };
+        println!("{:?} left in /tmp", tight());
+        for on_disk in [false, true] {
+            println!("on disk {on_disk}: {:?}", build(&b, on_disk, &mut |s| println!("  {s}")));
+        }
+        assert!(!root().unwrap().join("tmp").exists());
+    }
+
+    #[test]
+    fn a_fifth_for_the_others() {
+        let m = "tmpfs /tmp tmpfs rw,nosuid,huge=advise,usrquota 0 0\ntmpfs /run tmpfs rw 0 0\n";
+        assert!(quota(m, Path::new("/tmp")) && !quota(m, Path::new("/run")) && !quota(m, Path::new("/var/tmp")));
+        assert!(ran_out("as: x.o: Disk quota exceeded") && !ran_out("error: x"));
     }
 
     #[test]

@@ -179,7 +179,7 @@ fn nothing_is_hidden() {
     use crate::aur::Base;
     let long = "x".repeat(90) + "curl";
     let b = Base { name: "a".into(), files: vec![("PKGBUILD".into(), Some(format!("ok\n{long}\n\u{202e}evil\n"))), ("bin".into(), None)], votes: 9, ..Default::default() };
-    let v = rows(&Review { bases: vec![b], repo: vec![] }, 40);
+    let v = rows(&Review { bases: vec![b], repo: vec![], ..Default::default() }, 40);
     let all: String = v.iter().map(|r| if let Row::Code(s, _) = r { s.as_str() } else { "" }).collect();
     assert_eq!(all, format!("ok{long}�evil"));
     assert!(v.iter().any(|r| matches!(r, Row::Code(s, c) if s.contains("evil") && *c == BAD)));
